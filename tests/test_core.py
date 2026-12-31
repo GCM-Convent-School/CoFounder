@@ -1,0 +1,172 @@
+import datetime, unittest
+import base
+from base import idea, project, store, verdict
+import agy, claude, engine, github, sense
+from conf import ago, plain_markdown, check_setting
+
+
+class Core(unittest.TestCase):
+    def setUp(self):
+        self.s = store()
+
+    def tearDown(self):
+        self.s.close()
+
+    def test_repeats_are_dropped_per_project(self):
+        self.assertTrue(self.s.add_idea("a", "x", idea("Forgive spelling mistakes in search")))
+        self.assertIsNone(self.s.add_idea("a", "x", idea("Search: forgive the spelling mistakes")))
+        self.assertTrue(self.s.add_idea("b", "x", idea("Search: forgive the spelling mistakes")))
+
+    def test_at_most_three_survive_and_scores_are_clamped(self):
+        ids = [self.s.add_idea("a", "x", idea(t)) for t in ("red fox", "blue whale", "green tea", "old clock", "tall tree")]
+        v = {i: verdict(impact=n + 1) for n, i in enumerate(ids[:4])}
+        v[ids[4]] = verdict("kill", impact=9, effort=0)
+        self.s.judge(v, 3)
+        self.assertEqual([self.s.idea(i)["status"] for i in ids], ["parked", "proposed", "proposed", "proposed", "killed"])
+        self.assertEqual(self.s.idea(ids[4])["score"], 20.0)
+
+    def test_every_project_gets_its_turn(self):
+        """Nine projects, one a day: the most active first, and nobody starves."""
+        for n in range(9):
+            project(self.s, "p%d" % n, commits=100 - n, first_seen="2026-01-01T00:00:00")
+        seen, last = [], {}
+        for d in range(45):
+            t = datetime.datetime(2026, 1, 1, 12) + datetime.timedelta(days=d)
+            q = engine.due(self.s, t)
+            if q:
+                self.s.set_project(q[0], reviewed=t.isoformat())
+                if q[0] in last:
+                    self.assertTrue(7 <= d - last[q[0]] <= 14, (q[0], d, last))
+                last[q[0]] = d
+                seen.append(q[0])
+        self.assertEqual(seen[:3], ["p0", "p1", "p2"])
+        self.assertEqual(len(set(seen[:14])), 9)
+
+    def test_off_and_unapproved_private_projects_wait(self):
+        project(self.s, "a", enabled=0); project(self.s, "b", send_ok=0); project(self.s, "c")
+        self.assertEqual(engine.due(self.s), ["c"])
+
+    def test_which_repos_count_as_projects(self):
+        r = lambda n, fork=False, parent=None: {"nameWithOwner": n, "isFork": fork, "isArchived": False, "parent": parent}
+        up = {"name": "x", "owner": {"login": "GCM-Convent-School"}}
+        repos = [r("GCM-Convent-School/x"), r("modidiviyansh/x", True, up), r("GCM-Convent-School/y", True, {"name": "y", "owner": {"login": "someone"}}),
+                 r("modidiviyansh/quiet"), r("someone/z")]
+        counts = {"GCM-Convent-School/x": 3, "modidiviyansh/x": 3, "GCM-Convent-School/y": 1, "modidiviyansh/quiet": 0, "someone/z": 5}
+        self.assertEqual([x["nameWithOwner"] for x in github.choose(repos, counts)], ["GCM-Convent-School/x", "GCM-Convent-School/y"])
+
+    def test_outcome_knows_which_direction_is_good(self):
+        p = project(self.s)
+        o = lambda k, a, b: sense.outcome(p, {"metric": k, "baseline": a, "expected": "x"}, b, 14).split()[0]
+        self.assertEqual([o("todo_count", 3, 1), o("site_up", 1, 0), o("todo_count", 5, 5), o("todo_count", 5, None), o("by_hand", None, None)],
+                         ["better:", "worse:", "unchanged:", "unknown:", "check"])
+
+    def test_ideas_can_only_promise_numbers_that_were_measured(self):
+        self.assertEqual(sense.allowed(project(self.s), {"metrics": {"todo_count": 1, "round_trip_ms": 9, "code_lines": 5}}), ["todo_count", "by_hand"])
+
+    def test_agy_answers(self):
+        self.assertEqual(agy.parse_result('agy: hint\n{"status":"SUCCESS"}\n')["status"], "SUCCESS")
+        self.assertIsNone(agy.parse_result("sign in please"))
+        self.assertEqual(agy.parse_usage("G\tWeekly Limit Remaining\t100%\tx\nO\tWeekly Limit Remaining\t37%\tx"), 37)
+        self.assertIsNone(agy.parse_usage(""))
+        self.assertIn("verify", agy.needs_person("Error: Eligibility check failed: not eligible. Verify your account to continue."))
+
+    def test_low_or_unknown_quota_stops_agents(self):
+        e, real = engine.Engine(self.s, forced=True), agy.weekly_quota
+        try:
+            for left, ok in ((40, True), (39, False), (None, False)):
+                agy.weekly_quota, e.quota_at = (lambda left=left: left), None
+                if ok:
+                    e.need_agy()
+                else:
+                    self.assertRaises(engine.Pause, e.need_agy)
+        finally:
+            agy.weekly_quota = real
+
+    def test_no_agent_gets_shell_mcp_or_skipped_permissions(self):
+        seen = {}
+
+        class P:
+            pid, returncode = 0, 0
+
+            def __init__(self, cmd, **kw):
+                seen.update(cmd=cmd, stdin=kw["stdin"])
+
+            def communicate(self, *a, **k):
+                return '{"status":"SUCCESS","structured_output":{"a":1}}', ""
+        real = agy.subprocess.Popen, agy.binary
+        agy.subprocess.Popen, agy.binary = P, lambda: "agy"
+        try:
+            agy.run("x", "m", ".", {})
+        finally:
+            agy.subprocess.Popen, agy.binary = real
+        rules = seen["cmd"][seen["cmd"].index("--settings") + 1]
+        for x in ("command(*)", "mcp(*)", "write_file(*)"):
+            self.assertIn(x, rules)
+        self.assertEqual(seen["stdin"], agy.subprocess.DEVNULL)
+        c = claude.command("opus")
+        self.assertEqual(c[c.index("--tools") + 1], "Read,Edit,Write,Glob,Grep")
+        self.assertIn("--strict-mcp-config", c)
+        self.assertFalse([x for x in c + seen["cmd"] if "dangerously" in x or "bypass" in x])
+
+    def test_markdown_is_unwrapped(self):
+        for t in ("- a", "```markdown\n- a\n```", '```json\n{"lessons": "- a"}\n```', '{"x": "- a"}'):
+            self.assertEqual(plain_markdown(t), "- a")
+        self.assertEqual(plain_markdown("{not json"), "{not json")
+
+    def test_prompts_have_no_empty_places(self):
+        self.assertNotIn("{{", agy.prompt("common", name="a", about="b"))
+        self.assertIn("{{about}}", agy.prompt("common", name="{{about}}", about="b"))  # values are not templates
+        for a in engine.AGENTS:
+            self.assertNotIn("{{", agy.prompt(a, division="a", focus="b", max_lines=5))
+
+    def test_settings_refuse_nonsense(self):
+        for k, v in (("agy_min_quota", "10"), ("claude_builds_per_day", "2"), ("ideas_per_project", "4"), ("report_day", "Someday"), ("model_scan", "a b"), ("model_scan", "--x")):
+            self.assertRaises(ValueError, check_setting, k, v)
+        self.assertEqual(check_setting("idle_minutes", " 15 "), 15)
+
+    def test_report_is_one_task_listing_every_project(self):
+        project(self.s, "a"); project(self.s, "b")
+        for x in "ab":
+            self.s.write("INSERT INTO reviews(project,started,finished,status) VALUES(?,?,?,'done')", x, ago(hours=1), ago())
+        i = self.s.add_idea("a", "x", idea("Fix [it]")); self.s.judge({i: verdict()}, 3)
+        self.assertTrue(engine.write_report(self.s, "2026-12-28"))
+        r = self.s.rows("SELECT * FROM reports")
+        self.assertEqual(len(r), 1)
+        self.assertIn("1 improvement to decide", r[0]["title"])
+        self.assertIn("[Fix it](http://127.0.0.1:%d/idea/%d)" % (engine.PORT, i), r[0]["body"])
+        self.assertIn("**B**\n- Nothing new worth", r[0]["body"])
+        self.assertFalse(engine.write_report(self.s, "2027-01-04"))  # nothing new since
+
+    def test_report_can_be_rewritten_until_it_is_sent(self):
+        review = lambda x: self.s.write("INSERT INTO reviews(project,started,finished,status) VALUES(?,?,?,'done')", x, ago(), ago())
+        project(self.s, "a"); project(self.s, "b"); project(self.s, "c")
+        review("a"); engine.write_report(self.s, "2026-12-28")
+        review("a"); review("b"); self.assertTrue(engine.write_report(self.s, "2026-12-28", again=True))
+        r = self.s.rows("SELECT * FROM reports")
+        self.assertEqual(r[0]["body"].count("**A**"), 1)
+        self.assertEqual((len(r), "**A**" in r[0]["body"], "**B**" in r[0]["body"]), (1, True, True))
+        for status in ("sending", "sent"):
+            self.s.write("UPDATE reports SET status=?", status)
+            review("c"); self.assertFalse(engine.write_report(self.s, "2026-12-28", again=True))
+            self.assertEqual(self.s.one("SELECT body FROM reports")["body"], r[0]["body"])
+
+    def test_unclear_answer_never_posts_twice(self):
+        import updesk
+        project(self.s, "a"); self.s.write("INSERT INTO reviews(project,started,finished,status) VALUES('a',?,?,'done')", ago(), ago())
+        self.s.set("updesk_ok", "1")
+        posts, e = [], engine.Engine(self.s, forced=True)
+
+        def post(*a):
+            posts.append(a)
+            raise updesk.Unsure("gone")
+        real = updesk.post, updesk.find
+        updesk.post, updesk.find = post, lambda *a: True
+        try:
+            e.report(); self.s.set("updesk_next", ""); e.report(); e.report()
+        finally:
+            updesk.post, updesk.find = real
+        self.assertEqual((len(posts), self.s.one("SELECT status FROM reports")["status"]), (1, "sent"))
+
+
+if __name__ == "__main__":
+    unittest.main()

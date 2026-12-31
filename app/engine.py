@@ -1,0 +1,728 @@
+"""The loop: measure, learn, understand, scan, challenge, then you decide, build, and measure again after 14 days."""
+import concurrent.futures as cf
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import traceback
+
+import agy
+import checks
+import claude
+import github
+import safe
+import sense
+import updesk
+from conf import (DAYS, EXPIRE_DAYS, HOME, MAX_CHANGED_LINES, MAX_WAITING, MEASURE_AFTER_DAYS, PORT, SCANS_PER_REVIEW, ago, now, path,
+                  plain_markdown, read, save, setting, sh)
+from store import ACCEPTED, Store
+
+TEXT = {"type": "string"}
+SCORE = {"type": "integer", "minimum": 1, "maximum": 5}
+STEPS = ("update", "measure", "learn", "understand", "scan", "challenge")
+
+# agent: (engine, what it does). The Agents page lists these; each has a prompt file of the same name.
+AGENTS = {
+    "brain": ("Antigravity", "Studies a project and writes down how it works"),
+    "scan": ("Antigravity", "Looks for improvements in one area at a time"),
+    "critic": ("Antigravity", "Tries to kill each idea; only the best survive"),
+    "retro": ("Antigravity", "Turns your decisions and the results into lessons"),
+    "shared": ("Antigravity", "Finds lessons that hold for several projects"),
+    "build": ("Claude Code", "Writes a change you accepted"),
+    "review": ("Antigravity", "Checks a finished change before you see it"),
+}
+DIVISIONS = {
+    "user-experience": "The main journeys of the people who use this product, on a phone first: finding, doing, finishing, returning.",
+    "reliability": "Correctness bugs, lost or wrong data, failure handling, missing tests on code that matters.",
+    "speed": "Slowness people feel: slow phones and networks, heavy pages, slow queries, work done twice.",
+    "security-privacy": "Accounts, permissions, exposed data, unsafe input, privacy of children and staff, accessibility.",
+    "saving-work": "Manual work this product could take away from the people who run it.",
+    "adoption": "Why someone who should use this does not, or stops. Discovery, sharing, onboarding.",
+    "simplicity": "Code or features that cost more than they give: duplication, dead code, things to remove.",
+    "new-bets": "The next thing this product should do. Start with the smallest version that proves people want it.",
+}
+UPNOTES_DIVISIONS = {
+    "student-experience": "The phone-first journey from opening the site to reading the right page: finding, filtering, reading, returning. Speed counts as experience.",
+    "learning-content": "What is in the library and what is missing: classes, subjects, chapters, material types, naming, quality. Which files students really open and why.",
+    "growth-discovery": "How students and parents find and share UpNotes: search engines, WhatsApp previews and sharing, installable app, school channels.",
+    "teacher-operations": "Uploading, filing, correcting and understanding the library from the admin panel. Saving teachers time.",
+    "engagement-community": "Reasons to come back: revision plans, progress, exam calendar, notices, streaks that are honest and not manipulative.",
+    "engineering-performance": "Reliability, speed on slow phones and networks, sync and search quality, correctness bugs, simplicity of the Go code.",
+    "trust-safety": "Children's privacy, account and admin security, copyright of uploaded material, accessibility.",
+    "new-bets": "Adjacent digital products UpNotes could grow into for a CBSE school (doubt solving, tests, parent view, school systems). Start with the smallest version that proves demand.",
+}
+
+
+def obj(**props):
+    return {"type": "object", "properties": props, "required": list(props)}
+
+
+class Pause(Exception):
+    """Not a failure: work stops here and carries on later."""
+
+
+# --- is this a good moment?
+
+def idle_seconds():
+    _, out = sh(["/usr/sbin/ioreg", "-c", "IOHIDSystem", "-r", "-d", "1"], timeout=20)
+    m = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', out)
+    return int(m.group(1)) / 1e9 if m else 0
+
+
+def plugged_in():
+    return "'AC Power'" in sh(["/usr/bin/pmset", "-g", "batt"], timeout=20)[1]
+
+
+def why_wait(store):
+    """'' when background work may run now, otherwise the reason in plain words."""
+    if store.get("paused"):
+        return "Paused"
+    if not plugged_in():
+        return "Waiting: the Mac is on battery"
+    if shutil.disk_usage(path()).free < 3e9:
+        return "Waiting: this Mac has less than 3 GB of free space"
+    need = setting(store, "idle_minutes")
+    if idle_seconds() < need * 60:
+        return "Waiting until the Mac has been idle for %d minutes" % need
+    return ""
+
+
+# --- which project is next
+
+def due(store, today=None):
+    """Projects to review, best first: those that have waited a full extra week, then the most active."""
+    t = today or now()
+    out = []
+    for p in store.projects():
+        if not p["enabled"] or not p["send_ok"]:
+            continue
+        since = datetime.datetime.fromisoformat(p["reviewed"] or p["first_seen"])
+        days = (t.date() - since.date()).days
+        if p["reviewed"] and days < 7:
+            continue
+        waited = days - 7 if p["reviewed"] else days  # days since it first could have been reviewed
+        late = waited >= 6
+        out.append(((0, -waited, -p["commits"]) if late else (1, -p["commits"], 0), p["slug"]))
+    return [s for _, s in sorted(out)]
+
+
+class Engine:
+    def __init__(self, store=None, forced=False):
+        os.makedirs(HOME, mode=0o700, exist_ok=True)
+        self.store = store or Store(path("state.db"))
+        self.forced = forced
+        self.quota_at = None
+
+    def checkpoint(self):
+        """Called between steps. Work you started yourself does not wait for the Mac to be idle."""
+        why = "" if self.forced else why_wait(self.store)
+        if why:
+            raise Pause(why)
+
+    # --- Antigravity
+    def need_agy(self):
+        """Stops the work when Antigravity is signed out or too little of its weekly quota is left."""
+        if self.quota_at and (now() - self.quota_at).total_seconds() < 300:
+            return
+        try:
+            left = agy.weekly_quota()
+        except agy.SignIn as e:
+            self.block("agy", str(e))
+        self.store.set("quota", "" if left is None else left)
+        self.store.set("quota_at", now().isoformat())
+        if left is None:
+            self.block("agy", "Antigravity's quota could not be read, so no agent ran.")
+        low = setting(self.store, "agy_min_quota")
+        if left < low:
+            self.block("agy", "Antigravity has %d%% of its week left and %d%% is kept for you, so no agent ran." % (left, low))
+        self.store.set("blocked:agy", "")
+        self.quota_at = now()
+
+    def block(self, who, why):
+        self.store.set("blocked:" + who, why)
+        self.store.set("blocked_until:" + who, (now() + datetime.timedelta(hours=1)).isoformat())
+        raise Pause(why)
+
+    def ask(self, agent, p, parts, schema, cwd, division=""):
+        """One logged Antigravity job, retried once when the answer comes back empty or broken."""
+        text = "\n\n".join(parts)
+        for attempt in (1, 2):
+            st = Store(path("state.db"))  # scans run in threads; sqlite connections do not cross them
+            model = setting(st, "model_" + ("retro" if agent == "shared" else agent))
+            start = now()
+            try:
+                ans, info = agy.run(text, model, cwd, schema)
+                st.log(agent, True, p["slug"] if p else "", "agy", division, model, info["tokens"], info["secs"])
+                return ans
+            except agy.SignIn as e:
+                raise Pause(str(e))
+            except agy.AgyError as e:
+                st.log(agent, False, p["slug"] if p else "", "agy", division, model, secs=(now() - start).seconds, error=safe.scrub(str(e)))
+                if attempt == 2:
+                    raise
+                text += "\n\nYour previous attempt ended without an answer (%s). Do not repeat what caused it." % safe.scrub(str(e))
+            finally:
+                st.close()
+
+    # --- what every agent is told
+    def job(self, agent, **values):
+        text = "# Your job\n" + agy.prompt(agent, **values)
+        remark = self.store.remark(agent)
+        return text + ("\n\n# The founder's remarks for you\n" + remark if remark else "")
+
+    def view(self, p, tree=None, name="view"):
+        """A copy of the project that is safe to show a model."""
+        tree, dest = tree or github.folder(p, "repo"), github.folder(p, name)
+        withheld = safe.make_view(tree, github.tracked(tree), dest)
+        if name == "view":
+            self.store.set_project(p["slug"], withheld=json.dumps(sorted("%s: %s" % x for x in withheld.items() if x[1] not in ("not code", "binary"))))
+        return dest
+
+    def context(self, p, brain=True):
+        f = lambda n: read(github.folder(p, n))
+        parts = [agy.prompt("common", name=p["name"], about=p["about"] or "See its README and code.")]
+        for title, body in (("The founder's rules for this project", f("founder.md")), ("What we know about the product", f("brain.md") if brain else ""),
+                            ("Lessons for this project", f("lessons.md")), ("Lessons that hold for all projects", read(path("shared.md")))):
+            if body.strip():
+                parts.append("# %s\n%s" % (title, body))
+        parts.append("# Measurements\n" + self.measurements(p))
+        return parts
+
+    def measurements(self, p):
+        s = self.store.snapshot(p["slug"])
+        if not s:
+            return "No measurements yet."
+        d = {k: v for k, v in s["detail"].items() if k != "views_by_id"}
+        old = self.store.snapshot(p["slug"], 7)
+        return "Measured %s:\n%s\n\nA week or more earlier: %s\n\nWhat the numbers mean:\n%s\n\nDetail:\n%s" % (
+            s["day"], json.dumps(s["metrics"]), json.dumps(old["metrics"]) if old else "unknown, no history yet",
+            json.dumps({k: sense.meaning(p, k) for k in s["metrics"]}), safe.scrub(json.dumps(d, ensure_ascii=False)))
+
+    def considered(self, p):
+        out = []
+        for i in self.store.ideas(project=p["slug"]):
+            why = i["reason"] or (i["critic"] if i["status"] == "killed" else "")
+            out.append("- #%d [%s] %s%s" % (i["id"], i["status"], i["title"], ": " + why[:200] if why else ""))
+        return "# Already considered\n" + ("\n".join(out[-150:]) or "Nothing yet.")
+
+    # --- the steps of one review. Each can run again safely if it was interrupted.
+    def do_update(self, p, r):
+        bad = github.update(p)
+        if bad:
+            self.store.log("fetch packages", False, p["slug"], error="; ".join(bad))
+
+    def do_measure(self, p, r):
+        metrics, detail = sense.snapshot(p, self.store)
+        self.store.add_snapshot(p["slug"], metrics, detail)
+        errs = detail["sensor_errors"]
+        self.store.log("measure", not errs, p["slug"], error="; ".join(errs))
+
+    def do_learn(self, p, r):
+        """Only when there is something new to learn from."""
+        done = self.store.ideas("rejected", "expired", *ACCEPTED, project=p["slug"])
+        mark = json.dumps(sorted((i["id"], i["status"], i["reason"], i["outcome"]) for i in done))
+        if not done or mark == self.store.get("learned:" + p["slug"]):
+            return
+        self.need_agy()
+        facts = [{k: i[k] for k in ("title", "division", "status", "reason", "metric", "expected", "outcome")} for i in done]
+        ans = self.ask("retro", p, [agy.prompt("common", name=p["name"], about=p["about"]), "# The founder's rules for this project\n" + read(github.folder(p, "founder.md")),
+                                    "# Current lessons\n" + read(github.folder(p, "lessons.md"), "None."),
+                                    "# Decisions and results\n" + json.dumps(facts, ensure_ascii=False, indent=1), self.job("retro")],
+                       obj(markdown=TEXT), self.view(p))
+        self.rewrite(github.folder(p, "lessons.md"), github.folder(p, "history"), ans["markdown"])
+        self.store.set("learned:" + p["slug"], mark)
+        self.share_lessons()
+
+    def rewrite(self, file, history, text):
+        if read(file):
+            save(os.path.join(history, "%s-%s" % (now().strftime("%Y-%m-%d-%H%M"), os.path.basename(file))), read(file))
+        save(file, plain_markdown(text))
+
+    def share_lessons(self):
+        all_ = {p["name"]: read(github.folder(p, "lessons.md")) for p in self.store.projects() if p["send_ok"]}
+        all_ = {k: v for k, v in all_.items() if v.strip()}
+        if len(all_) < 2:
+            return
+        empty = path("empty")
+        os.makedirs(empty, exist_ok=True)
+        ans = self.ask("shared", None, ["# Lessons per project\n" + json.dumps(all_, ensure_ascii=False, indent=1),
+                                        "# Current shared lessons\n" + read(path("shared.md"), "None."), self.job("shared")], obj(markdown=TEXT), empty)
+        self.rewrite(path("shared.md"), path("history"), ans["markdown"])
+
+    def do_understand(self, p, r):
+        s = self.store.snapshot(p["slug"])
+        head = s["detail"].get("head", "") if s else ""
+        if head and head == self.store.get("brain:" + p["slug"]) and read(github.folder(p, "brain.md")):
+            return
+        self.need_agy()
+        ans = self.ask("brain", p, self.context(p, brain=False) + ["# What we knew before\n" + read(github.folder(p, "brain.md"), "Nothing."), self.job("brain")],
+                       obj(markdown=TEXT), self.view(p))
+        self.rewrite(github.folder(p, "brain.md"), github.folder(p, "history"), ans["markdown"])
+        self.store.set("brain:" + p["slug"], head)
+
+    def do_scan(self, p, r):
+        if len(self.store.ideas("proposed", project=p["slug"])) >= MAX_WAITING:
+            self.store.write("UPDATE reviews SET note=? WHERE id=?", "No new scan: %d ideas are still waiting for your decision." % MAX_WAITING, r["id"])
+            return
+        # A scan that was interrupted after saving its ideas is not repeated.
+        if self.store.one("SELECT 1 FROM ideas WHERE project=? AND status='new' AND created>=?", p["slug"], r["started"]):
+            return
+        self.need_agy()
+        names = UPNOTES_DIVISIONS if p["slug"] == "upnotes" else DIVISIONS
+        metrics = sense.allowed(p, self.store.snapshot(p["slug"]))
+        idea = obj(title=TEXT, kind={"type": "string", "enum": ["code", "people"]}, problem=TEXT, evidence=TEXT, proposal=TEXT, source=TEXT,
+                   metric={"type": "string", "enum": metrics}, expected=TEXT, steps={"type": "array", "items": TEXT, "maxItems": 10})
+        ctx, seen, cwd = self.context(p), self.considered(p), self.view(p)
+        chosen = self.store.pick_divisions(p["slug"], list(names), SCANS_PER_REVIEW)
+        work = {d: ctx + [seen, self.job("scan", division=d, focus=names[d]), "Allowed measurements:\n" + "\n".join(
+            "- %s: %s" % (m, sense.meaning(p, m)) for m in metrics)] for d in chosen}
+        with cf.ThreadPoolExecutor(2) as ex:
+            jobs = {d: ex.submit(self.ask, "scan", p, work[d], obj(ideas={"type": "array", "maxItems": 3, "items": idea}), cwd, d) for d in chosen}
+        failed = [j.exception() for j in jobs.values() if j.exception()]
+        if len(failed) == len(jobs):
+            raise failed[0]
+        for d, j in jobs.items():
+            for x in [] if j.exception() else j.result()["ideas"][:3]:
+                if x.get("metric") in metrics:
+                    self.store.add_idea(p["slug"], d, x)
+
+    def do_challenge(self, p, r):
+        new = self.store.ideas("new", project=p["slug"])
+        if not new:
+            return
+        self.need_agy()
+        if setting(self.store, "model_critic") == setting(self.store, "model_scan"):
+            raise RuntimeError("The model that challenges ideas must differ from the one that finds them. Change it in Settings.")
+        listing = [{k: i[k] for k in ("id", "division", "kind", "title", "problem", "evidence", "proposal", "source", "metric", "expected", "steps")} for i in new]
+        verdict = obj(id={"type": "integer"}, verdict={"type": "string", "enum": ["keep", "kill"]}, check=TEXT, sharper=TEXT, impact=SCORE, confidence=SCORE, effort=SCORE)
+        ans = self.ask("critic", p, self.context(p) + [self.considered(p), "# Ideas to judge\n" + json.dumps(listing, ensure_ascii=False, indent=1), self.job("critic")],
+                       obj(verdicts={"type": "array", "items": verdict}, note=TEXT), self.view(p))
+        ids = {i["id"] for i in new}
+        # Ideas left unjudged stay "new" and go to the next critic.
+        self.store.judge({v["id"]: v for v in ans["verdicts"] if v["id"] in ids}, setting(self.store, "ideas_per_project"))
+        self.store.write("UPDATE reviews SET note=? WHERE id=?", ans["note"], r["id"])
+
+    def review(self, r):
+        p = self.store.project(r["project"])
+        done = json.loads(r["done"])
+        for step in STEPS:
+            if step in done:
+                continue
+            self.checkpoint()
+            self.say("Reviewing %s: %s" % (p["name"], step))
+            try:
+                getattr(self, "do_" + step)(p, r)
+            except Pause:
+                raise
+            except Exception as e:
+                return self.review_failed(r, step, e)
+            done.append(step)
+            self.store.write("UPDATE reviews SET done=?,error='' WHERE id=?", json.dumps(done), r["id"])
+        self.store.write("UPDATE reviews SET status='done',finished=? WHERE id=?", now().isoformat(), r["id"])
+        self.store.set_project(p["slug"], reviewed=now().isoformat())
+        shutil.rmtree(github.folder(p, "view"), ignore_errors=True)
+        n = self.store.one("SELECT COUNT(*) n FROM ideas WHERE project=? AND status='proposed' AND created>=?", p["slug"], r["started"])["n"]
+        self.notify("%s reviewed: %s" % (p["name"], "%d to decide" % n if n else "nothing worth your time"))
+
+    def review_failed(self, r, step, e):
+        """Three tries a few hours apart, then this project waits a week like any other."""
+        self.trouble(step, e, r["project"])
+        tries = r["tries"] + 1
+        self.store.write("UPDATE reviews SET tries=?,error=?,next_try=?,status=? WHERE id=?", tries, "%s: %s" % (step, safe.scrub(str(e))[:300]),
+                         (now() + datetime.timedelta(hours=4)).isoformat(), "failed" if tries >= 3 else "open", r["id"])
+        if tries >= 3:
+            self.store.set_project(r["project"], reviewed=now().isoformat())
+
+    def trouble(self, job, e, project=""):
+        print("FAILED", project, job, "".join(traceback.format_exception(type(e), e, e.__traceback__)), file=sys.stderr, flush=True)
+        if not isinstance(e, agy.AgyError):  # those are logged where they happen
+            self.store.log(job, False, project, error=safe.scrub(str(e)))
+
+    def say(self, text):
+        self.store.set("doing", text)
+        print(now().isoformat(), text, flush=True)
+
+    def notify(self, text):
+        script = 'on run a\ndisplay notification (item 1 of a) with title "CoFounder"\nend run'
+        try:
+            subprocess.run(["/usr/bin/osascript", "-e", script, text], stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    # --- building an accepted idea. `build` holds where it got to, so it can stop between phases.
+    def builds_today(self):
+        return self.store.one("SELECT COUNT(DISTINCT division) n FROM runs WHERE engine='claude' AND at>=?", now().date().isoformat())["n"]
+
+    def next_build(self):
+        waiting = [i for i in self.store.ideas("approved") if i["kind"] == "code" and self.store.project(i["project"])["send_ok"]]
+        waiting.sort(key=lambda i: (not i["build"], i["decided"]))
+        for i in waiting:
+            state = json.loads(i["build"] or "{}")
+            if state.get("next_try", "") > now().isoformat():
+                continue
+            if self.may_build(i):
+                return i
+        return None
+
+    def may_build(self, i):
+        """Work already under way may finish. Anything that starts Claude anew counts against the day's limit."""
+        started = json.loads(i["build"] or "{}").get("phase", "prepare") != "prepare"
+        return started or self.builds_today() < setting(self.store, "claude_builds_per_day")
+
+    def fix(self, i, chosen):
+        """Queues the reviewer's findings that the founder ticked, and only those."""
+        found = json.loads(i["found"])
+        was = github.git("rev-parse", i["branch"], cwd=github.folder(self.store.project(i["project"]), "repo"))
+        state = {"phase": "prepare", "round": 1, "fails": [found[n] for n in chosen], "left": [x for n, x in enumerate(found) if n not in chosen],
+                 "was": was, "old_note": i["build_note"], "summary": "", "tries": 0}
+        return self.store.move(i["id"], ("built",), status="approved", build=json.dumps(state))
+
+    def build(self, i):
+        p = self.store.project(i["project"])
+        tree, copy = github.folder(p, "builds", "idea-%d" % i["id"]), github.folder(p, "builds", "copy-%d" % i["id"])
+        branch = "cofounder/idea-%d" % i["id"]
+        s = json.loads(i["build"] or "{}") or {"phase": "prepare", "round": 1, "fails": [], "summary": "", "tries": 0}
+        try:
+            while s["phase"] != "done":
+                self.checkpoint()
+                if (self.store.idea(i["id"]) or {}).get("status") != "approved":
+                    return self.drop_build(p, tree, copy)  # you changed your mind while it was being built
+                self.say("Building #%d %s: %s" % (i["id"], i["title"], s["phase"]))
+                getattr(self, "build_" + s["phase"])(p, i, s, tree, copy, branch)
+                self.store.update(i["id"], build=json.dumps(s))
+        except Pause:
+            raise
+        except claude.SignIn as e:
+            self.store.set("blocked:claude", str(e))
+            s["next_try"] = (now() + datetime.timedelta(hours=1)).isoformat()
+            self.store.update(i["id"], build=json.dumps(s))
+            raise Pause(str(e))
+        except Exception as e:
+            self.trouble("build", e, p["slug"])
+            s["tries"] += 1
+            s["next_try"] = (now() + datetime.timedelta(hours=4)).isoformat()
+            self.store.update(i["id"], build=json.dumps(s))
+            if s["tries"] < 3:
+                return
+            s.update(ok=False, note="Stopped after three errors. The last one: " + safe.scrub(str(e))[:500])
+        found = s.get("found", [])
+        if s["ok"] or not s.get("was"):
+            self.store.move(i["id"], ("approved",), status="built" if s["ok"] else "build_failed", branch=branch if s["ok"] else "", build_note=s["note"], build="", found=json.dumps(found))
+        self.drop_build(p, tree, copy)
+        if s.get("was") and not s["ok"]:  # a failed fix must not cost the build it started from
+            github.git("branch", "-f", branch, s["was"], cwd=github.folder(p, "repo"))
+            self.store.move(i["id"], ("approved",), status="built", branch=branch, build="", build_note="The fixes you chose did not work out, so this is still the earlier build. %s\n\n%s" % (s["note"], s["old_note"]))
+        elif not s["ok"]:
+            sh(["git", "branch", "-D", branch], github.folder(p, "repo"))
+        self.notify("#%d %s" % (i["id"], "could not be built" if not s["ok"] and not s.get("was") else "is built. The reviewer found %d problem%s for you to decide on" % (len(found), "" if len(found) == 1 else "s") if found else "is built and ready for you to review"))
+
+    def drop_build(self, p, tree, copy):
+        shutil.rmtree(copy, ignore_errors=True)
+        shutil.rmtree(tree, ignore_errors=True)
+        github.git("worktree", "prune", cwd=github.folder(p, "repo"))
+
+    def build_prepare(self, p, i, s, tree, copy, branch):
+        self.need_agy()  # no point in writing code nobody can review
+        why = claude.signed_in()
+        if why:
+            raise claude.SignIn(why)
+        self.store.set("blocked:claude", "")
+        github.update(p)
+        self.drop_build(p, tree, copy)
+        os.makedirs(os.path.dirname(tree), exist_ok=True)
+        repo = github.folder(p, "repo")
+        github.git("worktree", "add", "-q", "--force", "-B", branch, tree, s.get("was") or "origin/" + p["branch"], cwd=repo)
+        if s.get("was"):  # keep the earlier change as uncommitted work, so every limit applies to the whole of it
+            github.git("reset", "-q", "--mixed", github.git("merge-base", s["was"], "origin/" + p["branch"], cwd=repo), cwd=tree)
+        checks.share_dependencies(github.folder(p, "repo"), tree)
+        masks, files = {}, github.tracked(tree)
+        withheld = safe.make_view(tree, files, copy, masks)
+        s.update(base=github.git("rev-parse", "HEAD", cwd=tree), withheld=withheld, masks=masks, files=safe.files_in(copy), phase="write")
+
+    def build_write(self, p, i, s, tree, copy, branch):
+        note = "# The founder's notes on this idea\n" + i["reason"] if i["reason"] else ""
+        spec = "# Accepted idea\n" + idea_text(p, i)
+        parts = [agy.prompt("common", name=p["name"], about=p["about"] or "See its README and code."),
+                 "# The founder's rules for this project\n" + read(github.folder(p, "founder.md"), "None."),
+                 "# What we know about the product\n" + read(github.folder(p, "brain.md"), "Nothing yet."), spec, note,
+                 self.job("build", max_lines=MAX_CHANGED_LINES)]
+        if s["fails"]:
+            parts.append("# Your earlier attempt is already in the files, but it is not ready\nFix these problems and change nothing else. If you notice other problems, leave them and name them in your summary:\n\n" + "\n\n".join(s["fails"]))
+        model = setting(self.store, "model_build")
+        try:
+            s["summary"], info = claude.run("\n\n".join(x for x in parts if x), model, copy)
+            self.store.log("build", True, p["slug"], "claude", str(i["id"]), model, info["tokens"], info["secs"])
+        except claude.SignIn:
+            raise
+        except claude.ClaudeError as e:
+            self.store.log("build", False, p["slug"], "claude", str(i["id"]), model, error=safe.scrub(str(e)))
+            raise
+        s["phase"] = "check"
+
+    def build_check(self, p, i, s, tree, copy, branch):
+        try:
+            safe.take_back(copy, tree, s["files"], s["withheld"], s["masks"])
+            s["files"] = sorted(set(s["files"]) | set(safe.files_in(copy)))  # so a file made now can be removed in a later round
+            fails = policy(tree)
+        except safe.Refused as e:
+            fails = [str(e)]
+        s["unchecked"] = []
+        if not fails:
+            before = sense.main_checks(p) if s["base"] == github.git("rev-parse", "origin/" + p["branch"], cwd=github.folder(p, "repo")) else {}
+            for name, out in checks.run(tree, github.folder(p)).items():
+                if out and before.get(name):
+                    s["unchecked"].append(name)  # it already failed without this change, so it proves nothing
+                elif out:
+                    fails.append("%s fails:\n%s" % (name, safe.scrub(out[-3000:])))
+        self.after_gate(s, fails, "review")
+
+    def build_review(self, p, i, s, tree, copy, branch):
+        self.need_agy()
+        diff = self.safe_diff(p, tree, s)
+        ans = self.ask("review", p, [agy.prompt("common", name=p["name"], about=p["about"]), "# The founder's rules for this project\n" + read(github.folder(p, "founder.md"), "None."),
+                                     "# Idea\n" + idea_text(p, i),
+                                     "# Already known, the founder decided to leave these. Do not list them again\n" + "\n".join("- " + x for x in s["left"]) if s.get("left") else "", "# Diff\n" + diff[:150000], self.job("review")],
+                       obj(approve={"type": "boolean"}, problems={"type": "array", "items": TEXT}), copy, "")
+        # Claude does not act on these by itself. The founder ticks the ones worth fixing.
+        s["found"] = s.get("left", []) + ([] if ans["approve"] else ans["problems"] or ["The reviewer did not approve and gave no reason."])
+        s["phase"] = "commit"
+
+    def safe_diff(self, p, tree, s):
+        github.git("add", "-A", "-N", ".", cwd=tree)
+        return safe.mask(github.git("diff", "--no-ext-diff", "--no-textconv", cwd=tree), dict(s["masks"]))
+
+    def after_gate(self, s, fails, next_phase):
+        s["fails"] = fails
+        if not fails:
+            s["phase"] = next_phase
+        elif s["round"] >= 3:
+            s.update(ok=False, note="Stopped after three attempts.\n\n" + "\n\n".join(fails)[-3000:], phase="done")
+        else:
+            s["round"] += 1
+            s["phase"] = "write"
+
+    def build_commit(self, p, i, s, tree, copy, branch):
+        github.git("add", "-A", cwd=tree)
+        # Some repositories are public: the message says what changed, never the finding behind it.
+        github.git("commit", "-q", "--no-verify", "-m", "%s\n\nCoFounder-Idea: %d" % (i["title"], i["id"]), cwd=tree)
+        save(github.folder(p, "diffs", "idea-%d.diff" % i["id"]), github.git("show", "--format=", "--stat", "-p", "HEAD", cwd=tree))
+        note = s["summary"]
+        ran = [n for n, _, _ in checks.jobs(tree, github.folder(p, "venv")) if n not in s["unchecked"]]
+        note += "\n\nChecks that passed: " + (", ".join(ran) or "none; this project has no checks that run here")
+        if s["unchecked"]:
+            note += "\nNot proven, because they already fail without this change: " + ", ".join(s["unchecked"])
+        s.update(ok=True, note=note, phase="done")
+
+    # --- once a day, without AI
+    def housekeeping(self):
+        if self.store.get("housekept") == now().date().isoformat():
+            return
+        self.say("Looking for projects and results")
+        try:
+            github.discover(self.store)
+        except Exception as e:
+            self.trouble("find projects", e)
+        limit = ago(days=EXPIRE_DAYS)
+        self.store.write("UPDATE ideas SET status='expired',reason=? WHERE status='proposed' AND created<?", "no decision in %d days" % EXPIRE_DAYS, limit)
+        for p in self.store.projects():
+            if self.store.ideas("approved", "built", "shipped", project=p["slug"]):
+                self.checkpoint()
+                try:
+                    self.results(p)
+                except Exception as e:
+                    self.trouble("results", e, p["slug"])
+        self.store.set("housekept", now().date().isoformat())
+
+    def results(self, p):
+        """Notices ideas that reached the main branch, and measures them 14 days later."""
+        github.update(p)
+        log = github.git("log", "-500", "--format=%B", "origin/" + p["branch"], cwd=github.folder(p, "repo"))
+        for n in {int(x) for x in re.findall(r"^\s*(?:CoFounder|Engine)-Idea: (\d+)\s*$", log, re.M)}:
+            i = self.store.idea(n)
+            if i and i["project"] == p["slug"] and i["status"] in ("approved", "built", "build_failed"):
+                self.ship(i)
+        ready = [i for i in self.store.ideas("shipped", project=p["slug"]) if age(i) >= MEASURE_AFTER_DAYS]
+        if not ready:
+            return
+        metrics, detail = sense.snapshot(p, self.store)
+        self.store.add_snapshot(p["slug"], metrics, detail)
+        for i in ready:
+            after = metrics.get(i["metric"])
+            if after is None and i["metric"] != sense.BY_HAND and age(i) < MEASURE_AFTER_DAYS + 7:
+                continue  # the sensor may only be having a bad day
+            self.store.update(i["id"], status="measured", outcome=sense.outcome(p, i, after, age(i)))
+
+    def ship(self, i):
+        s = self.store.snapshot(i["project"])
+        self.store.move(i["id"], ("approved", "built", "build_failed"), status="shipped", shipped=now().date().isoformat(), build="",
+                        baseline=s["metrics"].get(i["metric"]) if s else None)
+
+    # --- the weekly report
+    def report_week(self):
+        """The date of the report day this week's report belongs to."""
+        back = (now().weekday() - DAYS.index(setting(self.store, "report_day"))) % 7
+        return (now().date() - datetime.timedelta(days=back)).isoformat()
+
+    def report(self):
+        week = self.report_week()
+        r = self.store.one("SELECT * FROM reports WHERE week=?", week)
+        if not r:
+            made = write_report(self.store, week)
+            if not made:
+                return
+            r = self.store.one("SELECT * FROM reports WHERE week=?", week)
+        if self.store.get("updesk_ok") and r["status"] in ("draft", "sending") and self.store.get("updesk_next") <= now().isoformat():
+            self.send(r)
+
+    def send(self, r):
+        project = setting(self.store, "updesk_project")
+        done = lambda url="": self.store.write("UPDATE reports SET status='sent',url=?,error='' WHERE id=?", url, r["id"])
+        try:
+            # A task cannot be deleted, so after an unclear answer look before trying again.
+            if r["status"] == "sending" and updesk.find(r["title"], project):
+                return done()
+            self.store.write("UPDATE reports SET status='sending' WHERE id=?", r["id"])
+            done(updesk.post(r["title"], r["body"], project))
+            self.store.log("weekly report", True)
+        except updesk.UpdeskError as e:
+            if not isinstance(e, updesk.Unsure):
+                self.store.write("UPDATE reports SET status='draft' WHERE id=? AND status='sending'", r["id"])
+            self.store.write("UPDATE reports SET error=? WHERE id=?", str(e), r["id"])
+            self.store.set("updesk_next", (now() + datetime.timedelta(hours=6)).isoformat())
+            self.store.log("weekly report", False, error=str(e))
+
+    # --- one wake-up of the background job
+    def ready(self, who):
+        return self.store.get("blocked_until:" + who) <= now().isoformat()
+
+    def open_review(self):
+        """The review to carry on with, or a new one when the day still has room."""
+        for r in self.store.rows("SELECT * FROM reviews WHERE status='open' ORDER BY id"):
+            p = self.store.project(r["project"])
+            if p["enabled"] and p["send_ok"] and r["next_try"] <= now().isoformat():
+                return r
+        if self.store.one("SELECT COUNT(*) n FROM reviews WHERE started>=?", now().date().isoformat())["n"] >= setting(self.store, "projects_per_day"):
+            return None
+        busy = {r["project"] for r in self.store.rows("SELECT project FROM reviews WHERE status='open'")}
+        nxt = [s for s in due(self.store) if s not in busy]
+        return self.start_review(nxt[0]) if nxt else None
+
+    def start_review(self, slug):
+        i = self.store.write("INSERT INTO reviews(project,started) VALUES(?,?)", slug, now().isoformat())
+        return self.store.one("SELECT * FROM reviews WHERE id=?", i)
+
+    def wake(self):
+        try:
+            self.checkpoint()
+            self.housekeeping()
+            self.report()
+            for _ in range(12):
+                self.checkpoint()
+                if not self.ready("agy"):
+                    break
+                i = self.next_build()
+                r = None if i else self.open_review()
+                if i:
+                    self.build(i)
+                elif r:
+                    self.review(r)
+                else:
+                    break
+            self.store.set("doing", "")
+        except Pause as e:
+            self.store.set("doing", "")
+            print(now().isoformat(), "stopped:", e, flush=True)
+
+
+def age(i):
+    return (now().date() - datetime.date.fromisoformat(i["shipped"])).days
+
+
+def idea_text(p, i):
+    out = ["%s: %s" % (k, i[k]) for k in ("title", "problem", "evidence", "proposal") if i[k]]
+    if i["sharper"]:
+        out.append("smaller version (build this one unless the founder's notes say otherwise): " + i["sharper"])
+    return "\n".join(out + ["should move: %s (%s)" % (sense.meaning(p, i["metric"]), i["expected"])])
+
+
+def write_report(store, week, again=False):
+    """Saves one draft for all reviews since the last report. False when there is nothing to tell.
+    again: write this week's draft anew with what was reviewed since. A report that was sent, or may have been, is never touched."""
+    if again:
+        old = store.one("SELECT * FROM reports WHERE week=?", week)
+        if old and old["status"] != "draft":
+            return False
+        if old:
+            store.write("UPDATE reviews SET report=0 WHERE report=?", old["id"])
+            store.write("DELETE FROM reports WHERE id=? AND status='draft'", old["id"])
+    reviews = store.rows("SELECT * FROM reviews WHERE status='done' AND report=0 AND project!='' ORDER BY id")
+    if not reviews:
+        return False
+    link = "http://127.0.0.1:%d" % PORT
+    names, lines, total = {p["slug"]: p["name"] for p in store.projects()}, [], 0
+    for r in {r["project"]: r for r in reviews}.values():  # a project reviewed twice is listed once, with its latest ideas
+        waiting = store.ideas("proposed", project=r["project"])
+        ideas = [i for i in waiting if i["created"] >= r["started"]]
+        total += len(waiting)
+        lines.append("**%s**" % names[r["project"]])
+        lines += ["- [%s](%s/idea/%d)" % (re.sub(r"[\[\]\\]", "", i["title"]), link, i["id"]) for i in ideas] or ["- Nothing new worth your time this week."]
+        if len(waiting) > len(ideas):
+            lines.append("- %d from an earlier review still waiting" % (len(waiting) - len(ideas)))
+        lines.append("")
+    day = datetime.date.fromisoformat(week)
+    title = "CoFounder, week of %d %s: %d improvement%s to decide" % (day.day, day.strftime("%b %Y"), total, "" if total == 1 else "s")
+    built = store.ideas("built")
+    if built:
+        lines += ["**Built, ready for you to review**"] + ["- [%s](%s/idea/%d)%s" % (re.sub(r"[\[\]\\]", "", i["title"]), link, i["id"], ", with %d reviewer findings to decide" % len(json.loads(i["found"])) if i["found"] != "[]" else "") for i in built] + [""]
+    lines.append("Decide in the dashboard: %s (opens on your Mac only)" % link)
+    n = store.write("INSERT INTO reports(created,week,title,body) VALUES(?,?,?,?)", now().isoformat(), week, title, "\n".join(lines))
+    for r in reviews:
+        store.write("UPDATE reviews SET report=? WHERE id=?", n, r["id"])
+    return True
+
+
+# --- limits no agent can talk its way past
+FORBIDDEN = re.compile(
+    r"(^|/)(\.env[^/]*|\.git[^/]*|\.npmrc|\.claude|\.gemini|\.agents?|\.mcp\.json|\.vscode|\.husky|CLAUDE\.md|AGENTS\.md|GEMINI\.md)(/|$)"
+    r"|(^|/)(deploy|deployment|infra|k8s|terraform|helm)/"
+    r"|(^|/)(Dockerfile[^/]*|docker-compose[^/]*|compose\.ya?ml|Procfile|vercel\.json|netlify\.toml|firebase\.json|fly\.toml|render\.yaml|railway\.\w+|wrangler\.\w+|nixpacks\.toml|nginx[^/]*\.conf|Caddyfile|start\.sh|[^/]*\.service)$"
+    r"|(^|/)(go\.(mod|sum)|package\.json|package-lock\.json|pnpm-(lock|workspace)\.yaml|yarn\.lock|bun\.lockb?|requirements[^/]*\.txt|pyproject\.toml|uv\.lock|Pipfile[^/]*|Gemfile[^/]*|Cargo\.(toml|lock))$"
+    r"|(^|/)(node_modules|vendor)/|(credential|secret|service[-_]?account)[^/]*\.(json|ya?ml|toml|txt)$|\.(db|sqlite3?|pem|key|p12|pfx)$", re.I)
+
+
+def policy(tree):
+    github.git("add", "-A", "-N", ".", cwd=tree)
+    raw = github.git("-c", "core.quotepath=false", "diff", "--numstat", "--no-renames", "--no-ext-diff", cwd=tree)
+    gone = github.git("-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", "--diff-filter=D", cwd=tree).splitlines()
+    added = "\n".join(l[1:] for l in github.git("diff", "--no-ext-diff", "--no-textconv", "-U0", cwd=tree).splitlines() if l.startswith("+") and not l.startswith("+++"))
+    fails = judge_change([l.split("\t") for l in raw.splitlines()], gone, added)
+    modes = github.git("diff", "--summary", "--no-renames", cwd=tree)
+    if re.search(r"create mode (120000|160000)", modes):
+        fails.append("Links and submodules are not allowed.")
+    return fails
+
+
+def judge_change(numstat, deleted, added=""):
+    if not numstat:
+        return ["No files were changed."]
+    fails, total = [], 0
+    for add, rem, name in numstat:
+        if not add.isdigit():
+            fails.append("%s is a binary file. Leave it out." % name)
+            continue
+        total += int(add) + int(rem)
+        if FORBIDDEN.search(name):
+            fails.append("%s must not be changed (secrets, deploy, dependencies and tool settings are off limits). Restore it." % name)
+        if sense.TEST.search(name) and int(rem) > int(add) and name not in deleted:
+            fails.append("%s lost test lines. Existing tests must stay." % name)
+    fails += ["%s was deleted. Restore the test file." % n for n in deleted if sense.TEST.search(n)]
+    if re.search(r"(?m)^\s*(t\.Skip(Now|f)?\(|(it|test|describe)\.(skip|only)\(|xit\(|xdescribe\(|@(pytest\.mark|unittest)\.skip)", added):
+        fails.append("Tests must not be skipped or singled out.")
+    if safe.SECRET_TEXT.search(added) or any(safe.looks_random(m) for m in safe.ASSIGNED.findall(added)):
+        fails.append("The change contains what looks like a secret.")
+    if total > MAX_CHANGED_LINES:
+        fails.append("%d lines changed; the limit is %d. Make it smaller." % (total, MAX_CHANGED_LINES))
+    return fails

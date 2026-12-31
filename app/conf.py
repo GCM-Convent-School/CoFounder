@@ -1,0 +1,130 @@
+"""Where things live, the settings the dashboard can change, and small helpers used everywhere."""
+import datetime
+import json
+import os
+import re
+import signal
+import subprocess
+import threading
+
+APP = os.path.dirname(os.path.abspath(__file__))
+HOME = os.environ.get("COFOUNDER_HOME") or os.path.expanduser("~/.cofounder")
+PORT = int(os.environ.get("COFOUNDER_PORT") or 4780)
+PATH = ":".join([os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+
+# name: (default, kind, lowest, highest, label). The Settings page is drawn from this table.
+SETTINGS = {
+    "idle_minutes": (10, "int", 1, 240, "Idle minutes before it may start"),
+    "projects_per_day": (1, "int", 1, 5, "Projects reviewed per day"),
+    "report_day": ("Monday", "day", None, None, "Day of the weekly report"),
+    "ideas_per_project": (3, "int", 1, 3, "Most ideas per project each week"),
+    "agy_min_quota": (40, "int", 40, 95, "Stop Antigravity below this % of its weekly quota"),
+    "claude_builds_per_day": (1, "int", 0, 1, "Claude builds per day"),
+    "model_scan": ("gemini-4-hydrogen-high", "model", None, None, "Model that finds ideas"),
+    "model_critic": ("gemini-helium-high", "model", None, None, "Model that challenges ideas (must differ)"),
+    "model_brain": ("gemini-helium-medium", "model", None, None, "Model that studies a project"),
+    "model_retro": ("gemini-helium-medium", "model", None, None, "Model that writes lessons"),
+    "model_review": ("gemini-helium-high", "model", None, None, "Model that reviews builds"),
+    "model_build": ("opus", "model", None, None, "Claude model that builds"),
+    "updesk_project": ("", "text", None, None, "UpDesk project for the weekly report"),
+}
+DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+OWNERS = ["modidiviyansh", "GCM-Convent-School"]
+ME = "modidiviyansh"
+MAX_CHANGED_LINES = 600
+MEASURE_AFTER_DAYS = 14
+EXPIRE_DAYS = 21
+SCANS_PER_REVIEW = 3
+MAX_WAITING = 6  # a project with this many undecided ideas is not scanned for more
+
+
+def path(*p):
+    return os.path.join(HOME, *p)
+
+
+def now():
+    return datetime.datetime.now().replace(microsecond=0)
+
+
+def ago(**kw):
+    return (now() - datetime.timedelta(**kw)).isoformat()
+
+
+def read(p, default=""):
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def save(p, text, mode=None):
+    """Write then rename, so a crash never leaves half a file. Each writer has its own temporary file."""
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = "%s.%d-%d.tmp" % (p, os.getpid(), threading.get_ident())
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    if mode:
+        os.chmod(tmp, mode)
+    os.replace(tmp, p)
+
+
+def setting(store, name):
+    v = store.get("set:" + name)
+    default, kind = SETTINGS[name][:2]
+    return default if v == "" else int(v) if kind == "int" else v
+
+
+def check_setting(name, value):
+    """The cleaned value, or ValueError with a sentence for the person."""
+    default, kind, low, high, label = SETTINGS[name]
+    value = str(value).strip()
+    if kind == "int":
+        if not re.match(r"^\d{1,4}$", value) or not low <= int(value) <= high:
+            raise ValueError("%s: use a number from %d to %d." % (label, low, high))
+        return int(value)
+    if kind == "day" and value not in DAYS:
+        raise ValueError("%s: choose a weekday." % label)
+    if kind == "model" and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,80}$", value):
+        raise ValueError("%s: use the model's name, without spaces." % label)
+    if kind == "text" and (len(value) > 100 or "\n" in value):
+        raise ValueError("%s: too long." % label)
+    return value
+
+
+def sh(cmd, cwd=None, timeout=300, env=None, stdin=None):
+    """Runs a command and returns (exit code, output). On timeout everything it started is stopped too."""
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+    try:
+        out, _ = p.communicate(stdin, timeout=timeout)
+        return p.returncode, (out or "").strip()
+    except subprocess.TimeoutExpired:
+        kill(p)
+        return 124, "timed out after %d seconds" % timeout
+
+
+def kill(p):
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        p.communicate(timeout=5)
+    except (subprocess.TimeoutExpired, ValueError):
+        pass
+
+
+def plain_markdown(text):
+    """Models sometimes wrap a markdown answer in a code fence or in another JSON object."""
+    text = text.strip()
+    m = re.match(r"^```\w*\n(.*)\n```$", text, re.S)
+    if m:
+        text = m.group(1).strip()
+    if text.startswith("{"):
+        try:
+            inner = [v for v in json.loads(text).values() if isinstance(v, str)]
+            return inner[0].strip() if inner else text
+        except (ValueError, AttributeError):
+            pass
+    return text

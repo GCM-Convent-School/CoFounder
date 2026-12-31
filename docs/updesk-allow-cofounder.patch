@@ -1,0 +1,50 @@
+diff --git a/version-2/internal/connect/authorize.go b/version-2/internal/connect/authorize.go
+index 851d537..040bc40 100644
+--- a/version-2/internal/connect/authorize.go
++++ b/version-2/internal/connect/authorize.go
+@@ -22,6 +22,7 @@ const (
+ 	claudeClient   = "https://claude.ai/oauth/mcp-oauth-client-metadata"
+ 	claudeRedirect = "https://claude.ai/api/mcp/auth_callback"
+ 	codeClient     = "https://claude.ai/oauth/claude-code-client-metadata"
++	coFounder      = "cofounder-mac" // the owner's weekly report job, on their own Mac
+ )
+ 
+ const (
+@@ -44,6 +45,7 @@ var clients = map[string]client{
+ 		origins: []string{"https://claude.ai", "https://claude.com"},
+ 	},
+ 	codeClient: {name: "Claude Code", allows: loopback},
++	coFounder:  {name: "CoFounder", allows: loopback},
+ }
+ 
+ // Claude Code listens on this computer, on whatever port was free.
+@@ -113,7 +115,7 @@ func (s *service) parseAuthorize(v url.Values) (req authRequest, fatal, code str
+ 	req.ClientID, req.RedirectURI = v.Get("client_id"), v.Get("redirect_uri")
+ 	c, ok := clients[req.ClientID]
+ 	if !ok {
+-		return req, "UpDesk only connects to Claude and Claude Code. This request came from something else.", ""
++		return req, "UpDesk only connects to Claude, Claude Code and CoFounder. This request came from something else.", ""
+ 	}
+ 	if !c.allows(req.RedirectURI) {
+ 		return req, "The return address in this request is not one " + c.name + " uses, so nothing was sent to it.", ""
+@@ -205,7 +207,7 @@ func (s *service) consent(w http.ResponseWriter, r *http.Request, u *core.User)
+ 	}
+ 	s.views.Render(w, r, u, "consent.html", core.Page{Title: "Connect " + c.name, Nav: "connect", Bare: true,
+ 		Data: consentData{authRequest: req, ClientName: c.name, Host: to.Host, CSRF: s.csrf(r, u, req),
+-			Local: req.ClientID == codeClient}})
++			Local: req.ClientID != claudeClient}})
+ }
+ 
+ // decide is the answer to the consent form: a code, or "access_denied".
+diff --git a/version-2/internal/connect/connect_test.go b/version-2/internal/connect/connect_test.go
+index a5743c5..6f68b8c 100644
+--- a/version-2/internal/connect/connect_test.go
++++ b/version-2/internal/connect/connect_test.go
+@@ -241,6 +241,7 @@ func TestConsentPageAndApproval(t *testing.T) {
+ 	for _, tc := range []struct{ client, redirect, name, host, formAction string }{
+ 		{claudeClient, claudeRedirect, "Claude", "claude.ai", "form-action 'self' https://claude.ai https://claude.com"},
+ 		{codeClient, codeBack, "Claude Code", "localhost:53682", "form-action 'self' http://localhost:53682"},
++		{coFounder, "http://127.0.0.1:8/callback", "CoFounder", "127.0.0.1:8", "form-action 'self' http://127.0.0.1:8"},
+ 		{codeClient, "http://127.0.0.1:8/callback", "Claude Code", "127.0.0.1:8", "form-action 'self' http://127.0.0.1:8"},
+ 	} {
+ 		q := request(tc.client, tc.redirect)
