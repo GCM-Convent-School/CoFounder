@@ -26,6 +26,7 @@ SETTINGS = {
     "model_retro": ("gemini-helium-medium", "model", None, None, "Model that writes lessons"),
     "model_review": ("gemini-helium-high", "model", None, None, "Model that reviews builds"),
     "model_build": ("opus", "model", None, None, "Claude model that builds"),
+    "open_by_itself": ("Yes", "yesno", None, None, "Open the dashboard when I come back and something new is waiting (once a day at most)"),
     "updesk_project": ("", "text", None, None, "UpDesk project for the weekly report"),
 }
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
@@ -85,6 +86,8 @@ def check_setting(name, value):
         return int(value)
     if kind == "day" and value not in DAYS:
         raise ValueError("%s: choose a weekday." % label)
+    if kind == "yesno" and value not in ("Yes", "No"):
+        raise ValueError("%s: choose Yes or No." % label)
     if kind == "model" and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,80}$", value):
         raise ValueError("%s: use the model's name, without spaces." % label)
     if kind == "text" and (len(value) > 100 or "\n" in value):

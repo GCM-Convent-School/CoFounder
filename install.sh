@@ -8,11 +8,15 @@ cd "$(dirname "$0")"
 DATA="${HOME:?}/.cofounder"
 BIN="${HOME:?}/.local/bin/cofounder"
 AGENTS="${HOME:?}/Library/LaunchAgents"
+APP="${HOME:?}/Applications/CoFounder.app"
 WORKER="in.cofounder.worker"
 WEB="in.cofounder.dashboard"
 
 if [ -e "$BIN" ] && ! grep -q "cofounder/app" "$BIN"; then
   echo "$BIN belongs to something else. Nothing was changed." >&2; exit 1
+fi
+if [ -e "$APP" ] && [ ! -f "$APP/Contents/Resources/in.cofounder" ]; then
+  echo "$APP belongs to something else. Nothing was changed." >&2; exit 1
 fi
 if [ -f "$AGENTS/in.gcmconventschool.upnotes-cofounder.plist" ]; then
   echo "The old UpNotes engine is still installed. Remove it first: ~/.upnotes-engine/source/install.sh --remove" >&2; exit 1
@@ -23,6 +27,7 @@ fi
 
 for L in "$WORKER" "$WEB"; do launchctl bootout "gui/$UID/$L" 2>/dev/null || true; done
 if [ "${1:-}" = "--remove" ]; then
+  [ -f "$APP/Contents/Resources/in.cofounder" ] && rm -r "${HOME:?}/Applications/CoFounder.app"
   rm -f "${HOME:?}/Library/LaunchAgents/in.cofounder.worker.plist" "${HOME:?}/Library/LaunchAgents/in.cofounder.dashboard.plist" "${HOME:?}/.local/bin/cofounder"
   echo "Stopped. Its memory is still in $DATA"; exit 0
 fi
@@ -33,6 +38,26 @@ cp app/*.py "$DATA/app/"
 cp app/prompts/*.md "$DATA/app/prompts/"
 printf '#!/bin/sh\nexec /usr/bin/python3 "%s/app/cofounder.py" "$@"\n' "$DATA" > "$BIN"
 chmod +x "$BIN"
+
+# The icon in ~/Applications: opens the dashboard, already signed in
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+touch "$APP/Contents/Resources/in.cofounder"
+cp docs/CoFounder.icns "$APP/Contents/Resources/"
+printf '#!/bin/sh\nexec "%s"\n' "$BIN" > "$APP/Contents/MacOS/CoFounder"
+chmod +x "$APP/Contents/MacOS/CoFounder"
+cat > "$APP/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>in.cofounder.app</string>
+  <key>CFBundleName</key><string>CoFounder</string>
+  <key>CFBundleExecutable</key><string>CoFounder</string>
+  <key>CFBundleIconFile</key><string>CoFounder</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>LSUIElement</key><true/>
+</dict></plist>
+EOF
 
 agent() { # label, command, extra keys, log name
   cat > "$AGENTS/$1.plist" <<EOF
@@ -57,4 +82,4 @@ EOF
 }
 agent "$WORKER" wake "<key>StartInterval</key><integer>120</integer><key>ProcessType</key><string>Background</string>" worker
 agent "$WEB" serve "<key>KeepAlive</key><true/>" dashboard
-echo "Installed. Dashboard: http://127.0.0.1:4780 (or run: cofounder)"
+echo "Installed. Dashboard: http://127.0.0.1:4780 (or open CoFounder from Applications or Spotlight)"

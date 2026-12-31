@@ -45,7 +45,7 @@ class Web(unittest.TestCase):
 
     def test_every_page_opens_and_escapes(self):
         self.s.add_snapshot("demo", {"todo_count": 3, "checks_failing": 0}, {"checks": {"t": "passes"}})
-        for u in ("/", "/projects", "/project/demo", "/idea/%d" % self.i, "/builds", "/report", "/agents", "/log", "/settings"):
+        for u in ("/", "/ideas", "/more", "/?did=%d" % self.i, "/projects", "/project/demo", "/idea/%d" % self.i, "/builds", "/report", "/agents", "/log", "/settings"):
             st, body, r = self.req("GET", u)
             self.assertEqual(st, 200, u)
             self.assertNotIn("<script", body)
@@ -85,6 +85,56 @@ class Web(unittest.TestCase):
         self.assertEqual((self.s.idea(self.i)["status"], self.s.idea(self.i)["reason"]), ("approved", "small please"))
         self.assertEqual(self.req("POST", u, {"do": "reject", "note": "changed my mind"})[0], 303)
         self.assertEqual(self.s.idea(self.i)["status"], "rejected")
+
+    def test_today_goes_one_idea_at_a_time_with_undo(self):
+        j = self.s.add_idea("demo", "x", idea("Second matter")); self.s.update(j, status="proposed", score=1, pitch="Parents find it faster")
+        body = self.req("GET", "/")[1]
+        self.assertIn("1 of 2", body); self.assertNotIn("Parents find it faster", body)
+        st, _, r = self.req("POST", "/idea/%d/decide" % self.i, {"do": "no1", "note": "really"})
+        self.assertEqual((st, r.headers["Location"], self.s.idea(self.i)["reason"]), (303, "/?did=%d" % self.i, "Too big for what it gives: really"))
+        body = self.req("GET", r.headers["Location"])[1]
+        self.assertIn("2 of 2", body); self.assertIn("Parents find it faster", body); self.assertIn("Undo", body)
+        self.req("POST", "/idea/%d/undo" % self.i, {})
+        self.assertEqual(self.s.idea(self.i)["status"], "proposed")
+        self.req("POST", "/idea/%d/decide" % self.i, {"do": "later", "note": "ask Ravi"})
+        i = self.s.idea(self.i)
+        self.assertEqual((i["status"], i["reason"]), ("proposed", "ask Ravi")); self.assertGreater(i["later"], i["created"][:10])
+        self.assertIn("1 of 1", self.req("GET", "/")[1])
+        self.req("POST", "/idea/%d/decide" % j, {"do": "accept", "note": ""})
+        self.assertIn("That is everything for today", self.req("GET", "/")[1])
+        self.assertEqual(self.req("POST", "/idea/%d/decide" % self.i, {"do": "no9", "note": "x"})[0], 400)
+
+    def test_today_names_the_build_that_really_comes_first(self):
+        j = self.s.add_idea("demo", "x", idea("Second matter")); self.s.update(j, status="proposed", score=99, pitch="Newer but higher")
+        self.s.update(self.i, status="approved", decided="2020-01-01T00:00:00", pitch="Older decision")
+        r = self.req("POST", "/idea/%d/decide" % j, {"do": "accept", "note": ""})[2]
+        body = self.req("GET", r.headers["Location"])[1]
+        self.assertIn("after 1 other.", body); self.assertIn("Claude builds “Older decision”", body); self.assertIn("1 more after it", body)
+
+    def test_undo_cannot_reach_old_or_built_work(self):
+        for f in (dict(status="built", branch="b"), dict(status="approved", branch="", decided="2020-01-01"), dict(status="approved", build="{}", decided=web.now().isoformat())):
+            self.s.update(self.i, **f)
+            self.assertEqual(self.req("POST", "/idea/%d/undo" % self.i, {})[0], 400, f)
+
+    def test_remarks_reach_one_project_or_all(self):
+        self.req("POST", "/tell", {"text": "Phones first", "about": ""})
+        self.req("POST", "/tell", {"text": "No new pages", "about": "demo"})
+        ctx = "\n".join(web.engine.Engine(self.s).context(self.p))
+        self.assertIn("Phones first", ctx); self.assertIn("No new pages", ctx)
+        self.assertEqual(self.req("POST", "/tell", {"text": " ", "about": ""})[0], 400)
+        self.assertEqual(self.req("POST", "/tell", {"text": "x", "about": "../../x"})[0], 400)
+
+    def test_opens_by_itself_once_a_day_when_you_are_back(self):
+        e, real = web.engine, web.engine.idle_seconds
+        try:
+            e.idle_seconds = lambda: 5
+            self.assertFalse(e.should_open(self.s))
+            self.s.set("news", "1"); self.assertTrue(e.should_open(self.s))
+            e.idle_seconds = lambda: 900; self.assertFalse(e.should_open(self.s))
+            e.idle_seconds = lambda: 5; self.s.set("opened", web.now().date().isoformat()); self.assertFalse(e.should_open(self.s))
+            self.s.set("opened", ""); self.s.set("set:open_by_itself", "No"); self.assertFalse(e.should_open(self.s))
+        finally:
+            e.idle_seconds = real
 
     def test_fixing_needs_a_tick(self):
         self.s.update(self.i, status="built", branch="", found='["<b>one</b>"]')

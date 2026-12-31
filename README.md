@@ -4,15 +4,15 @@ Runs in the background on this Mac, reviews your software projects and brings at
 
 ## Every day
 
-Run `cofounder`. It opens the dashboard and signs that browser in.
+Open **CoFounder** from Spotlight or your Applications folder. It also opens by itself, at most once a day, when you come back to the Mac and something new is waiting (you can turn that off in Settings).
 
-1. **Ideas**: accept or reject. A reason is required to reject. Notes on an accepted idea go to the builder.
+1. **Today**: one decision at a time: yes, tomorrow, or no with a one-tap reason. Add a remark to any of them; it goes to the builder. There is an undo.
 2. **Builds**: read the change and tick any reviewer findings you want fixed. Claude fixes only those. Then take the branch yourself if you like it.
-3. **Agents**: leave a remark, and that agent follows it from its next run.
+3. **Tell CoFounder something**: a remark for one project or for all of them. The agents read it from their next run.
 
 | Command | What it does |
 |---|---|
-| `cofounder` | open the dashboard |
+| `cofounder` | open the dashboard, same as the icon |
 | `cofounder status` | what it is doing, or why it is waiting |
 | `cofounder pause` / `resume` | stop and start all work |
 | `cofounder review NAME` | review one project now, without waiting for idle time |

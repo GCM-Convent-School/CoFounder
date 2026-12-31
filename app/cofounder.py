@@ -18,7 +18,7 @@ import sys
 os.umask(0o077)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import engine
-from conf import path, setting
+from conf import now, path, setting
 from store import Store
 
 
@@ -59,6 +59,11 @@ def main(argv):
         return subprocess.run(["/usr/bin/open", web.ticket()])
     store = Store(path("state.db"))
     if cmd == "wake":  # launchd calls this every two minutes
+        if engine.should_open(store):
+            store.set("opened", now().date().isoformat())
+            store.set("news", "")
+            import web
+            subprocess.run(["/usr/bin/open", web.ticket()])
         if engine.why_wait(store):
             return None
         locked(engine.Engine(store).wake, quiet=True)

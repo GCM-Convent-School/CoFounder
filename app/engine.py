@@ -90,6 +90,19 @@ def why_wait(store):
     return ""
 
 
+def build_queue(store):
+    """Accepted code ideas in the order they will be built: work under way, then your oldest decision."""
+    waiting = [i for i in store.ideas("approved") if i["kind"] == "code" and store.project(i["project"])["send_ok"]]
+    return sorted(waiting, key=lambda i: (not i["build"], i["decided"]))
+
+
+def should_open(store):
+    """True once a day at most, when the person is back at the Mac and something new waits for them."""
+    if not store.get("news") or store.get("paused") or setting(store, "open_by_itself") != "Yes" or store.get("opened") == now().date().isoformat():
+        return False
+    return idle_seconds() < 60
+
+
 # --- which project is next
 
 def due(store, today=None):
@@ -184,7 +197,7 @@ class Engine:
     def context(self, p, brain=True):
         f = lambda n: read(github.folder(p, n))
         parts = [agy.prompt("common", name=p["name"], about=p["about"] or "See its README and code.")]
-        for title, body in (("The founder's rules for this project", f("founder.md")), ("What we know about the product", f("brain.md") if brain else ""),
+        for title, body in (("What the founder told all agents", read(path("notes.md"))), ("The founder's rules for this project", f("founder.md")), ("What we know about the product", f("brain.md") if brain else ""),
                             ("Lessons for this project", f("lessons.md")), ("Lessons that hold for all projects", read(path("shared.md")))):
             if body.strip():
                 parts.append("# %s\n%s" % (title, body))
@@ -297,7 +310,7 @@ class Engine:
         if setting(self.store, "model_critic") == setting(self.store, "model_scan"):
             raise RuntimeError("The model that challenges ideas must differ from the one that finds them. Change it in Settings.")
         listing = [{k: i[k] for k in ("id", "division", "kind", "title", "problem", "evidence", "proposal", "source", "metric", "expected", "steps")} for i in new]
-        verdict = obj(id={"type": "integer"}, verdict={"type": "string", "enum": ["keep", "kill"]}, check=TEXT, sharper=TEXT, impact=SCORE, confidence=SCORE, effort=SCORE)
+        verdict = obj(id={"type": "integer"}, verdict={"type": "string", "enum": ["keep", "kill"]}, check=TEXT, sharper=TEXT, pitch=TEXT, cost=TEXT, impact=SCORE, confidence=SCORE, effort=SCORE)
         ans = self.ask("critic", p, self.context(p) + [self.considered(p), "# Ideas to judge\n" + json.dumps(listing, ensure_ascii=False, indent=1), self.job("critic")],
                        obj(verdicts={"type": "array", "items": verdict}, note=TEXT), self.view(p))
         ids = {i["id"] for i in new}
@@ -325,6 +338,8 @@ class Engine:
         self.store.set_project(p["slug"], reviewed=now().isoformat())
         shutil.rmtree(github.folder(p, "view"), ignore_errors=True)
         n = self.store.one("SELECT COUNT(*) n FROM ideas WHERE project=? AND status='proposed' AND created>=?", p["slug"], r["started"])["n"]
+        if n:
+            self.store.set("news", "1")
         self.notify("%s reviewed: %s" % (p["name"], "%d to decide" % n if n else "nothing worth your time"))
 
     def review_failed(self, r, step, e):
@@ -357,9 +372,7 @@ class Engine:
         return self.store.one("SELECT COUNT(DISTINCT division) n FROM runs WHERE engine='claude' AND at>=?", now().date().isoformat())["n"]
 
     def next_build(self):
-        waiting = [i for i in self.store.ideas("approved") if i["kind"] == "code" and self.store.project(i["project"])["send_ok"]]
-        waiting.sort(key=lambda i: (not i["build"], i["decided"]))
-        for i in waiting:
+        for i in build_queue(self.store):
             state = json.loads(i["build"] or "{}")
             if state.get("next_try", "") > now().isoformat():
                 continue
@@ -417,6 +430,7 @@ class Engine:
             self.store.move(i["id"], ("approved",), status="built", branch=branch, build="", build_note="The fixes you chose did not work out, so this is still the earlier build. %s\n\n%s" % (s["note"], s["old_note"]))
         elif not s["ok"]:
             sh(["git", "branch", "-D", branch], github.folder(p, "repo"))
+        self.store.set("news", "1")
         self.notify("#%d %s" % (i["id"], "could not be built" if not s["ok"] and not s.get("was") else "is built. The reviewer found %d problem%s for you to decide on" % (len(found), "" if len(found) == 1 else "s") if found else "is built and ready for you to review"))
 
     def drop_build(self, p, tree, copy):
@@ -446,6 +460,7 @@ class Engine:
         note = "# The founder's notes on this idea\n" + i["reason"] if i["reason"] else ""
         spec = "# Accepted idea\n" + idea_text(p, i)
         parts = [agy.prompt("common", name=p["name"], about=p["about"] or "See its README and code."),
+                 "# What the founder told all agents\n" + read(path("notes.md"), "Nothing."),
                  "# The founder's rules for this project\n" + read(github.folder(p, "founder.md"), "None."),
                  "# What we know about the product\n" + read(github.folder(p, "brain.md"), "Nothing yet."), spec, note,
                  self.job("build", max_lines=MAX_CHANGED_LINES)]
