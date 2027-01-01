@@ -75,3 +75,4 @@ progress{appearance:none;-webkit-appearance:none;display:block;width:100%;height
 @media(prefers-reduced-motion:reduce){.pulse,.bob,#beam,#team a.on{animation:none}}
 .near .cloud,.near .sun,.near .glow{display:none}main>.water{position:relative;height:150px;border-radius:18px;overflow:hidden;margin-bottom:22px}.row>.grow{flex:1}
 .crew{display:grid;gap:10px;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));margin-top:20px}.crew .box{margin:0}.crew p{margin:0 0 4px}.crew details+details{border-top:1px solid var(--line)}.crew details:first-of-type{margin-top:8px}
+@media(min-width:1020px) and (max-width:1399px){.hero h1{font-size:36px;max-width:310px}}

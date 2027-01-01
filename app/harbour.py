@@ -31,10 +31,10 @@ BACK = ('<defs><linearGradient id="sky" x2="0" y2="1"><stop class="s1"/><stop cl
         '<linearGradient id="ray" x1="1"  x2="0"><stop class="r1"/><stop class="r2" offset="1"/></linearGradient><linearGradient id="tower" x2="1"><stop class="t1"/><stop class="t2" offset="1"/></linearGradient></defs>'
         '<path fill="url(#sky)" d="M0 0H1200V250H0Z"/>'
         '<g class="stars"><circle cx="520" cy="38" r="1.6"/><circle cx="610" cy="92" r="1.2"/><circle cx="700" cy="30" r="1.8"/><circle cx="770" cy="118" r="1.2"/><circle cx="858" cy="52" r="1.5"/><circle cx="930" cy="104" r="1.3"/><circle cx="1140" cy="40" r="1.7"/><circle cx="1172" cy="122" r="1.2"/><circle cx="330" cy="22" r="1.3"/><circle cx="452" cy="128" r="1.3"/></g>'
-        '<circle class="glow" cx="800" cy="128" r="74"/><circle class="sun" cx="800" cy="128" r="38"/>'
-        '<g class="cloud"><path d="M560 196c4-22 32-28 46-14 10-30 58-32 68-2 20-14 46 0 46 16Z"/><path d="M905 92c4-16 24-20 34-10 8-22 42-24 50-2 15-9 33 1 33 12Z"/><path d="M150 214c5-20 30-24 42-12 12-26 50-26 58 2 16-10 36 0 36 10Z"/></g>'
+        '<circle class="glow" cx="925" cy="132" r="60"/><circle class="sun" cx="925" cy="132" r="32"/>'
+        '<g class="cloud"><path d="M560 196c4-22 32-28 46-14 10-30 58-32 68-2 20-14 46 0 46 16Z"/><path d="M1085 92c4-16 24-20 34-10 8-22 42-24 50-2 15-9 33 1 33 12Z"/><path d="M150 214c5-20 30-24 42-12 12-26 50-26 58 2 16-10 36 0 36 10Z"/></g>'
         '<path class="far" d="M0 232Q90 176 170 204T330 190Q400 150 480 200T690 214Q780 180 860 212T1200 190V256H0Z"/><path class="mid" d="M0 244Q120 208 230 232T470 226Q560 206 640 236T900 236L1200 228V262H0Z"/>'
-        '<path fill="url(#sea)" d="M0 248H1200V460H0Z"/><path class="glint" d="M740 256h120M762 268h78M746 282h104M778 298h50M768 316h66"/>'
+        '<path fill="url(#sea)" d="M0 248H1200V460H0Z"/><path class="glint" d="M855 254h66M842 264h70M850 276h48M838 290h40"/>'
         '<path class="wave" d="M40 282q22-8 44 0t44 0M300 268q18-6 36 0t36 0M480 346q24-9 48 0t48 0M70 352q24-9 48 0t48 0M690 356q24-9 48 0t48 0M960 350q24-9 48 0t48 0M260 442q28-10 56 0t56 0M700 446q28-10 56 0t56 0"/>')
 LAND = ('<path class="rock" d="M876 326Q898 284 944 272L982 236Q1020 212 1068 216L1126 196Q1168 184 1200 186V338Q1120 322 1040 332T876 326Z"/><path class="rockdark" d="M1068 216L1126 196Q1168 184 1200 186V338Q1140 326 1086 329Q1102 280 1068 216Z"/>'
         '<path class="grass" d="M944 272L982 236Q1020 212 1068 216L1126 196Q1168 184 1200 186V206Q1160 204 1120 218T1040 238Q990 246 944 272Z"/><path class="foam" d="M866 328Q900 320 940 329T1040 334T1130 328T1204 338"/>'
