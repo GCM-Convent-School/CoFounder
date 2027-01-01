@@ -50,6 +50,9 @@ progress::-webkit-progress-bar{background:var(--soft)}progress::-webkit-progress
 .card{padding:24px;view-transition-name:card}.card h1{font-size:30px;line-height:1.2;letter-spacing:-.01em;margin:6px 0 12px;text-wrap:balance}.card details{border-top:1px solid var(--line);margin-top:16px}.card details+details{margin-top:0}
 .facts{display:flex;flex-wrap:wrap;gap:6px 20px;padding:0;margin:16px 0;list-style:none;font-size:16px}.card .acts button{flex:1 1 auto}.card .acts button.main{flex:2 1 220px}
 .why{display:grid;gap:8px;padding-bottom:8px}.why button{text-align:left}
+.plain{margin:16px 0}.plain dt{margin-top:14px;font-weight:600}.plain dd{font-size:18px;line-height:1.45}
+.msg{max-width:88%;border-radius:14px;padding:12px 16px;margin:0 0 12px;white-space:pre-wrap;background:var(--card);border:1px solid var(--line)}.msg.you{margin-left:auto;background:var(--soft);border-color:var(--soft)}
+.offer{border:1px solid var(--act);border-radius:12px;padding:12px 16px 16px;margin:0 0 20px;max-width:88%}.offer p{white-space:pre-wrap}#end{scroll-margin-top:16px}.asks{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0}
 .flash{display:flex;justify-content:space-between;align-items:center;gap:12px;background:var(--soft);border-radius:12px;padding:10px 10px 10px 16px;margin:0 0 20px}.flash p{margin:0}
 @media(min-width:560px){.why{grid-template-columns:1fr 1fr}.card{padding:32px}}
 @media(prefers-reduced-motion:reduce){@view-transition{navigation:none}}
@@ -59,6 +62,10 @@ MORE = (("/report", "Weekly report", "What was found this week, and posting it t
         ("/log", "Log", "Every job, failure and token used"), ("/settings", "Settings", "Timing, limits, models, and pausing the background work"))
 # One tap is enough to say no. Each of these teaches the agents something different.
 REASONS = ("Not important enough now", "Too big for what it gives", "We already have this", "I don't believe the evidence", "Not how we want to do it")
+
+
+ASKS = ("Explain it more simply", "What could go wrong?", "Is there a smaller version?", "Should we do this now?")
+TALK_MINUTES = 11  # two tries of four minutes, and some room. After that the answer is not coming.
 
 
 class Problem(Exception):
@@ -116,13 +123,13 @@ class Pages:
         hidden = "".join('<input type="hidden" name="%s" value="%s">' % (e(k), e(v)) for k, v in fields.items())
         return self.form(action, '%s<button%s>%s</button>' % (hidden, ' class="main"' if main else "", e(label)), "in")
 
-    def page(self, title, here, body):
+    def page(self, title, here, body, refresh=""):
         here = "/more" if here in [m[0] for m in MORE] else here
         n = len(self.waiting())
         nav = "".join('<a href="%s"%s>%s%s</a>' % (u, ' aria-current="page"' if u == here else "", t, " <b>%d</b>" % n if u == "/" and n else "") for u, t in NAV)
         return ('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-                '<title>%s · CoFounder</title><link rel="stylesheet" href="/style.css"></head><body><nav aria-label="Pages"><div>%s</div></nav><main>%s</main></body></html>'
-                % (e(title), nav, body))
+                '%s<title>%s · CoFounder</title><link rel="stylesheet" href="/style.css"></head><body><nav aria-label="Pages"><div>%s</div></nav><main>%s</main></body></html>'
+                % ('<meta http-equiv="refresh" content="3;url=%s">' % e(refresh) if refresh else "", e(title), nav, body))
 
     def alerts(self):
         out = []
@@ -205,9 +212,47 @@ class Pages:
                '<div class="acts"><button class="main" name="do" value="accept">%s</button><button name="do" value="later">Tomorrow</button></div>'
                '<details><summary>No, because…</summary><div class="why">%s</div></details>') % (
                    "What to change, what to watch out for" if i["kind"] == "code" else "Who does it, by when", e(i["reason"]), yes, why)
-        return '<article class="card"><div class="dim">%s</div><h1>%s</h1><p>%s</p>%s%s<details><summary>Show me the evidence and the plan</summary><p class="dim">#%d %s</p>%s%s</details></article>' % (
-            e(self.names.get(i["project"], i["project"])), e(i["pitch"] or i["title"]), e(i["cost"] or i["problem"]), self.facts(i), self.form("/idea/%d/decide" % i["id"], ask),
+        return '<article class="card"><div class="dim">%s</div><h1>%s</h1>%s%s<div class="acts"><a class="btn" href="/idea/%d/talk">%s</a></div>%s<details><summary>Technical details</summary><p class="dim">#%d %s</p>%s%s</details></article>' % (
+            e(self.names.get(i["project"], i["project"])), e(i["pitch"] or i["title"]), self.plain(i), self.facts(i), i["id"], "Carry on talking about it" if self.s.talk(i["id"]) else "Talk it over first",
+            self.form("/idea/%d/decide" % i["id"], ask),
             i["id"], e(i["title"]), '<p class="dim">How we will know it worked: %s</p>' % self.moves(i), self.evidence(i))
+
+    def plain(self, i):
+        """The idea in the founder's words: what they get comes first."""
+        rows = [("What you get", i["gain"]), ("Today", i["cost"] or i["problem"]), ("What we would do", i["plan"]), ("The catch", i["doubt"])]
+        return '<dl class="plain">%s</dl>' % "".join("<dt>%s</dt><dd>%s</dd>" % (k, e(v)) for k, v in rows if v)
+
+    # --- talking about one idea
+    def thinking(self, said):
+        return bool(said) and said[-1]["who"] == "you" and (now() - datetime.datetime.fromisoformat(said[-1]["at"])).total_seconds() < TALK_MINUTES * 60
+
+    def talk(self, i):
+        said, can, here = self.s.talk(i["id"]), engine.offers(i), "/idea/%d" % i["id"]
+        busy = self.thinking(said)
+        b = ['<div class="dim">%s · %s</div><h1>%s</h1>' % (e(self.names.get(i["project"], i["project"])), e(STATUS[i["status"]]), e(i["pitch"] or i["title"])),
+             "<details%s><summary>The idea in short</summary>%s</details>" % ("" if said else " open", self.plain(i))]
+        for m in said:
+            end = ' id="end"' if m is said[-1] else ""
+            if m["who"] == "error":
+                b.append('<div class="warn"%s>%s</div>' % (end, e(m["text"])))
+                continue
+            b.append('<div class="msg%s"%s>%s</div>' % (" you" if m["who"] == "you" else "", end, e(m["text"])))
+            if m["used"]:
+                b.append('<p class="dim">You chose: %s</p>' % e(m["used"]))
+            elif m["offer"] in can and m is said[-1]:
+                b.append('<div class="offer">%s%s</div>' % ('<div class="dim">This is what will be recorded</div><p>%s</p>' % e(m["note"]) if m["note"] else "",
+                                                            self.button(here + "/offer", can[m["offer"]][0], True, m=m["id"])))
+        if busy:
+            b.append('<p class="dim" role="status">CoFounder is reading the code and thinking. This usually takes under a minute, and you can leave this page.</p>')
+            return self.page("Talk", "/", "".join(b), refresh="%s/talk?at=%d#end" % (here, now().timestamp()))  # a new address each time: with only #end the browser would jump, not load
+        if said and said[-1]["who"] == "you":
+            b.append('<div class="warn">No answer came. Send your message again.</div>')
+        asks = "".join(self.button(here + "/say", x, text=x) for x in ASKS if x not in [m["text"] for m in said])
+        b.append('<div class="asks">%s</div>' % asks if asks else "")
+        again = said[-2]["text"] if len(said) > 1 and said[-1]["who"] == "error" else said[-1]["text"] if said and said[-1]["who"] == "you" else ""
+        b.append(self.form(here + "/say", '<label for="text">Your message</label><textarea id="text" name="text" maxlength="4000" required>%s</textarea><div class="acts"><button class="main">Send</button>'
+                                          '<a class="btn" href="%s">%s</a></div>' % (e(again), "/" if i["status"] == "proposed" else here, "Back to the decision" if i["status"] == "proposed" else "Back to the idea")))
+        return self.page("Talk", "/", "".join(b))
 
     def built_card(self, i):
         n = len(json.loads(i["found"]))
@@ -257,7 +302,7 @@ class Pages:
         return e("%s. %s" % (sense.meaning(p, i["metric"]) if i["metric"] != sense.BY_HAND else "Checked by hand", i["expected"]))
 
     def evidence(self, i):
-        rows = [("Evidence", i["evidence"]), ("Proposal", i["proposal"]), ("Smaller version", i["sharper"]), ("Second opinion", i["critic"]), ("Source", i["source"]),
+        rows = [("Problem", i["problem"]), ("Evidence", i["evidence"]), ("Proposal", i["proposal"]), ("Smaller version", i["sharper"]), ("Second opinion", i["critic"]), ("Source", i["source"]),
                 ("Scores", "impact %d, confidence %d, effort %d (of 5)" % (i["impact"], i["confidence"], i["effort"]))]
         return "<dl>%s</dl>" % "".join("<dt>%s</dt><dd>%s</dd>" % (k, e(v)) for k, v in rows if v)
 
@@ -298,7 +343,7 @@ class Pages:
     def idea(self, i):
         p = self.s.project(i["project"])
         b = ['<div class="dim"><a href="/project/%s">%s</a> · %s · %s</div><h1>%s</h1><p class="dim">#%d %s</p>' % (e(p["slug"]), e(p["name"]), e(i["division"]), e(STATUS[i["status"]]), e(i["pitch"] or i["title"]), i["id"], e(i["title"] if i["pitch"] else "")),
-             "<p>%s</p>" % e(i["problem"]), '<p class="dim">Should move: %s</p>' % self.moves(i)]
+             self.plain(i), '<div class="acts"><a class="btn" href="/idea/%d/talk">Talk it over</a></div>' % i["id"]]
         if i["outcome"]:
             b.append("<p><b>Result:</b> %s</p>" % e(i["outcome"]))
         if i["reason"]:
@@ -328,7 +373,7 @@ class Pages:
         diff = read(github.folder(p, "diffs", "idea-%d.diff" % i["id"])) if i["branch"] else ""
         if diff:
             b.append('<h2>Changes</h2><pre class="code" tabindex="0">%s</pre>' % e(diff[:200000]))
-        b.append("<h2>Why</h2>" + self.evidence(i))
+        b.append('<details><summary>Technical details</summary><p class="dim">How we will know it worked: %s</p>%s</details>' % (self.moves(i), self.evidence(i)))
         return self.page(i["title"], "/builds" if i["branch"] else "/ideas", "".join(b))
 
     def health(self, p):
@@ -494,6 +539,9 @@ class Pages:
         m = re.match(r"^/idea/(\d{1,9})$", u)
         if m and self.s.idea(int(m.group(1))):
             return self.idea(self.s.idea(int(m.group(1))))
+        m = re.match(r"^/idea/(\d{1,9})/talk$", u)
+        if m and self.s.idea(int(m.group(1))):
+            return self.talk(self.s.idea(int(m.group(1))))
         m = re.match(r"^/project/([a-z0-9-]+)$", u)
         if m and self.s.project(m.group(1)):
             return self.project(self.s.project(m.group(1)))
@@ -502,7 +550,7 @@ class Pages:
     # --- changes. Each returns the page to show next.
     def post(self, u, f):
         s = self.s
-        m = re.match(r"^/idea/(\d{1,9})/(decide|tick|shipped|build|fix|later|undo)$", u)
+        m = re.match(r"^/idea/(\d{1,9})/(decide|tick|shipped|build|fix|later|undo|say|offer)$", u)
         if m:
             i = s.idea(int(m.group(1)))
             if not i:
@@ -528,8 +576,7 @@ class Pages:
                 raise Problem("Write your remark first.")
             if f.get("about") and not p:
                 raise Problem("That project is not here any more.")
-            where = github.folder(p, "founder.md") if p else path("notes.md")
-            save(where, (read(where).rstrip() + "\n- %s (%s)\n" % (text.replace("\n", "\n  "), day(now().isoformat()))).lstrip())
+            self.remember(p, text)
             return "/?told=1"
         if u == "/settings":
             new = {k: check_setting(k, f[k]) for k in SETTINGS if k in f}
@@ -572,6 +619,17 @@ class Pages:
             if not ok:
                 raise Problem("This idea has moved on: it is now “%s”." % STATUS[s.idea(i["id"])["status"]].lower())
             return "/?did=%d" % i["id"] if i["status"] == "proposed" else here
+        if what == "say":
+            text = f.get("text", "").replace("\r\n", "\n").strip()[:4000]
+            if not text:
+                raise Problem("Write your message first.")
+            if self.thinking(s.talk(i["id"])):
+                raise Problem("CoFounder is still answering your last message.")
+            s.say(i["id"], "you", text)
+            start("talk", str(i["id"]))
+            return here + "/talk#end"
+        if what == "offer":
+            return self.take_offer(i, f.get("m", ""))
         if what == "later":
             return self.put_off(i)
         if what == "undo":
@@ -607,6 +665,35 @@ class Pages:
             raise Problem("Claude has already built today. This one is next in line.")
         start("build", str(i["id"]))
         return "/builds"
+
+    def remember(self, p, text):
+        where = github.folder(p, "founder.md") if p else path("notes.md")
+        save(where, (read(where).rstrip() + "\n- %s (%s)\n" % (text.replace("\n", "\n  "), day(now().isoformat()))).lstrip())
+
+    def take_offer(self, i, n):
+        """The button under the last answer. What it does is read from the saved message, never from the form."""
+        said, can = self.s.talk(i["id"]), engine.offers(i)
+        m = said[-1] if said else None
+        if not m or str(m["id"]) != n or m["used"] or m["offer"] not in can:
+            raise Problem("This button is out of date. Open the conversation again.")
+        do, note = m["offer"], m["note"]
+        if do == "remember":
+            self.remember(self.s.project(i["project"]), note)
+            there = "/idea/%d/talk#end" % i["id"]
+        elif do == "fix":
+            found = json.loads(i["found"]) + ["The founder asks: " + note]
+            self.s.update(i["id"], found=json.dumps(found))
+            if not engine.Engine(self.s).fix(self.s.idea(i["id"]), [len(found) - 1]):
+                raise Problem("This idea has moved on.")
+            there = "/builds"
+        elif do == "later":
+            there = self.put_off(i)
+        else:
+            if do == "accept" and i["status"] in ("proposed", "approved") and i["reason"] and i["reason"] not in note:
+                note = i["reason"] + "\n" + note  # what you wrote earlier still counts
+            there = self.change_idea(i, "decide", {"do": do, "note": note})
+        self.s.write("UPDATE talk SET used=? WHERE id=?", can[do][0], m["id"])
+        return there
 
     def put_off(self, i, note=None):
         f = {"later": (now().date() + datetime.timedelta(days=1)).isoformat()}

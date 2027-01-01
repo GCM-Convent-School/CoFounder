@@ -21,7 +21,7 @@ class Web(unittest.TestCase):
 
     def setUp(self):
         self.s = web.Store(web.path("state.db"))
-        for t in ("projects", "ideas", "runs", "kv", "reviews", "reports", "remarks"):
+        for t in ("projects", "ideas", "runs", "kv", "reviews", "reports", "remarks", "talk"):
             self.s.write("DELETE FROM " + t)
         self.p = project(self.s)
         self.i = self.s.add_idea("demo", "x", idea("<script>alert(1)</script>"))
@@ -110,6 +110,34 @@ class Web(unittest.TestCase):
         r = self.req("POST", "/idea/%d/decide" % j, {"do": "accept", "note": ""})[2]
         body = self.req("GET", r.headers["Location"])[1]
         self.assertIn("after 1 other.", body); self.assertIn("Claude builds “Older decision”", body); self.assertIn("1 more after it", body)
+
+    def test_talking_leads_to_a_decision_only_when_you_press(self):
+        i, real, started = self.i, web.start, []
+        web.start = lambda *a: started.append(a)
+        try:
+            self.assertEqual(self.req("GET", "/idea/%d/talk" % i)[0], 200)
+            self.assertEqual(self.req("POST", "/idea/%d/say" % i, {"text": " "})[0], 400)
+            self.assertEqual(self.req("POST", "/idea/%d/say" % i, {"text": "Why <b>now</b>?"})[0], 303)
+            self.assertEqual(started, [("talk", str(i))])
+            body = self.req("GET", "/idea/%d/talk" % i)[1]
+            self.assertRegex(body, r'http-equiv="refresh" content="3;url=/idea/%d/talk\?at=\d+#end"' % i); self.assertIn("Why &lt;b&gt;now", body); self.assertNotIn("<textarea", body)
+            self.assertEqual(self.req("POST", "/idea/%d/say" % i, {"text": "again"})[0], 400)
+            self.s.update(i, reason="Phones first")
+            m = self.s.say(i, "cofounder", "Because.", "accept", "Keep it <small>")
+            body = self.req("GET", "/idea/%d/talk" % i)[1]
+            self.assertNotIn('http-equiv="refresh"', body); self.assertIn("Keep it &lt;small&gt;", body); self.assertIn("Yes, build it this way", body)
+            self.assertEqual(self.s.idea(i)["status"], "proposed")
+            self.assertEqual(self.req("POST", "/idea/%d/offer" % i, {"m": "999"})[0], 400)
+            self.assertEqual(self.req("POST", "/idea/%d/offer" % i, {"m": m, "note": "do something else"})[0], 303)
+            self.assertEqual((self.s.idea(i)["status"], self.s.idea(i)["reason"]), ("approved", "Phones first\nKeep it <small>"))
+            self.assertEqual(self.req("POST", "/idea/%d/offer" % i, {"m": m})[0], 400)  # once only
+            m = self.s.say(i, "cofounder", "ok", "remember", "No new pages")
+            self.req("POST", "/idea/%d/offer" % i, {"m": m})
+            self.assertIn("No new pages", web.read(web.github.folder(self.p, "founder.md")))
+            self.s.say(i, "you", "hello"); self.s.write("UPDATE talk SET at='2020-01-01T00:00:00' WHERE text='hello'")
+            self.assertIn("No answer came", self.req("GET", "/idea/%d/talk" % i)[1])
+        finally:
+            web.start = real
 
     def test_undo_cannot_reach_old_or_built_work(self):
         for f in (dict(status="built", branch="b"), dict(status="approved", branch="", decided="2020-01-01"), dict(status="approved", build="{}", decided=web.now().isoformat())):

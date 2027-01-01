@@ -117,7 +117,7 @@ class Core(unittest.TestCase):
         self.assertNotIn("{{", agy.prompt("common", name="a", about="b"))
         self.assertIn("{{about}}", agy.prompt("common", name="{{about}}", about="b"))  # values are not templates
         for a in engine.AGENTS:
-            self.assertNotIn("{{", agy.prompt(a, division="a", focus="b", max_lines=5))
+            self.assertNotIn("{{", agy.prompt(a, division="a", focus="b", max_lines=5, offers="- none"))
 
     def test_settings_refuse_nonsense(self):
         for k, v in (("agy_min_quota", "10"), ("claude_builds_per_day", "2"), ("ideas_per_project", "4"), ("report_day", "Someday"), ("model_scan", "a b"), ("model_scan", "--x")):

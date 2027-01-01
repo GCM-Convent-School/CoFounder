@@ -25,6 +25,8 @@ SETTINGS = {
     "model_brain": ("gemini-helium-medium", "model", None, None, "Model that studies a project"),
     "model_retro": ("gemini-helium-medium", "model", None, None, "Model that writes lessons"),
     "model_review": ("gemini-helium-high", "model", None, None, "Model that reviews builds"),
+    "model_explain": ("gemini-helium-medium", "model", None, None, "Model that puts ideas in plain words"),
+    "model_talk": ("gemini-helium-medium", "model", None, None, "Model that talks with you about an idea"),
     "model_build": ("opus", "model", None, None, "Claude model that builds"),
     "open_by_itself": ("Yes", "yesno", None, None, "Open the dashboard when I come back and something new is waiting (once a day at most)"),
     "updesk_project": ("", "text", None, None, "UpDesk project for the weekly report"),

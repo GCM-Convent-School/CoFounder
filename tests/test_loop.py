@@ -18,7 +18,7 @@ class Loop(unittest.TestCase):
         agy.weekly_quota, claude.signed_in = lambda: 90, lambda: ""
         github.gh, checks.fetch_dependencies = lambda *a: "2", lambda *a: []
         engine.Engine.notify = lambda self, t: None
-        self.prompts, self.strict, self.approve = [], False, [True]
+        self.prompts, self.strict, self.approve, self.gain, self.reply = [], False, [True], "Less typing", {}
         agy.run, claude.run = self.agy, self.claude
         checks.run = lambda tree, pd: {"tests": "" if "a + b" in read(tree + "/add.py") or not self.strict else "assert -1 == 3"}
         self.fix = lambda d: save(d + "/add.py", "def add(a, b):\n    return a + b\n")
@@ -33,6 +33,13 @@ class Loop(unittest.TestCase):
     def agy(self, text, model, cwd, schema, minutes=15):
         self.prompts.append(text)
         keys, info = set(schema["properties"]), {"tokens": 10, "secs": 1}
+        if "reply" in keys:
+            return self.reply, info
+        if "ideas" in keys and "gain" in schema["properties"]["ideas"]["items"]["properties"]:
+            s = store_reader()
+            ids = [i["id"] for i in s.ideas("proposed", "approved")]
+            s.close()
+            return {"ideas": [dict(id=i, pitch="Short", gain=self.gain, today="t", plan="pl", doubt="d") for i in ids]}, info
         if "ideas" in keys:
             return {"ideas": [idea("Idea %s %d" % (os.urandom(3).hex(), n)) for n in range(2)]}, info
         if "verdicts" in keys:
@@ -62,6 +69,40 @@ class Loop(unittest.TestCase):
         self.assertEqual((len(self.s.ideas("proposed")), len(self.s.ideas("parked"))), (3, 3))
         self.assertEqual(read(github.folder(self.p, "brain.md")), "- text")
         self.assertEqual(engine.due(self.s), [])
+
+    def test_ideas_get_plain_words_and_a_bad_answer_does_not_stop_the_review(self):
+        self.gain = None  # breaks the explainer
+        self.e.review(self.e.start_review("demo"))
+        self.assertEqual(self.s.one("SELECT status FROM reviews")["status"], "done")
+        self.assertEqual({i["gain"] for i in self.s.ideas("proposed")}, {""})
+        self.gain = "Less typing"
+        self.e.do_explain(self.p)
+        self.assertEqual({(i["pitch"], i["gain"], i["doubt"]) for i in self.s.ideas("proposed")}, {("Short", "Less typing", "d")})
+
+    def test_talking_only_adds_messages(self):
+        i = self.s.add_idea("demo", "x", idea("Talk"))
+        self.s.update(i, status="proposed", reason="")
+        self.s.say(i, "you", "Mail me at someone@real-school.in. Is it worth it?")
+        self.reply = {"reply": "Yes.", "offer": "accept", "note": "Only for phones."}
+        self.e.answer(self.s.idea(i))
+        m = self.s.talk(i)[-1]
+        self.assertEqual((m["who"], m["text"], m["offer"], m["note"]), ("cofounder", "Yes.", "accept", "Only for phones."))
+        self.assertEqual(self.s.idea(i)["status"], "proposed")
+        self.assertIn("Is it worth it?", self.prompts[-1])
+        self.assertNotIn("someone@real-school.in", self.prompts[-1])
+        self.assertFalse(os.path.exists(github.folder(self.p, "talk-%d" % i)))
+        n = len(self.prompts)
+        self.e.answer(self.s.idea(i))  # nothing new was said
+        self.assertEqual(len(self.prompts), n)
+        self.s.say(i, "you", "Fix it then")
+        self.reply = {"reply": "No.", "offer": "fix", "note": "x"}  # there is no build to fix
+        self.e.answer(self.s.idea(i))
+        self.assertEqual(self.s.talk(i)[-1]["offer"], "")
+        self.s.set_project("demo", send_ok=0)
+        self.s.say(i, "you", "And now?")
+        n = len(self.prompts)
+        self.e.answer(self.s.idea(i))
+        self.assertEqual((self.s.talk(i)[-1]["who"], len(self.prompts)), ("error", n))
 
     def test_coming_back_stops_after_the_step_and_later_resumes(self):
         self.e.forced, calls = False, []

@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS ideas(
   impact INTEGER DEFAULT 0, confidence INTEGER DEFAULT 0, effort INTEGER DEFAULT 0, score REAL DEFAULT 0,
   critic TEXT DEFAULT '', sharper TEXT DEFAULT '', status TEXT DEFAULT 'new', reason TEXT DEFAULT '',
   decided TEXT DEFAULT '', branch TEXT DEFAULT '', build_note TEXT DEFAULT '',
-  shipped TEXT DEFAULT '', baseline REAL, outcome TEXT DEFAULT '', steps TEXT DEFAULT '[]', build TEXT DEFAULT '', found TEXT DEFAULT '[]', pitch TEXT DEFAULT '', cost TEXT DEFAULT '', later TEXT DEFAULT '');
+  shipped TEXT DEFAULT '', baseline REAL, outcome TEXT DEFAULT '', steps TEXT DEFAULT '[]', build TEXT DEFAULT '', found TEXT DEFAULT '[]', pitch TEXT DEFAULT '', cost TEXT DEFAULT '', later TEXT DEFAULT '', gain TEXT DEFAULT '', plan TEXT DEFAULT '', doubt TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS snapshots(project TEXT, day TEXT, taken TEXT, metrics TEXT, detail TEXT, PRIMARY KEY(project, day));
 CREATE TABLE IF NOT EXISTS runs(
   id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, engine TEXT DEFAULT 'code', project TEXT DEFAULT '', job TEXT, division TEXT DEFAULT '',
@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS reports(
   id INTEGER PRIMARY KEY AUTOINCREMENT, created TEXT, week TEXT UNIQUE, title TEXT, body TEXT, status TEXT DEFAULT 'draft',
   url TEXT DEFAULT '', error TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS remarks(agent TEXT PRIMARY KEY, text TEXT);
+CREATE TABLE IF NOT EXISTS talk(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, idea INTEGER, at TEXT, who TEXT, text TEXT, offer TEXT DEFAULT '', note TEXT DEFAULT '', used TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
 """
 # new -> proposed | parked | killed; proposed -> approved | rejected | expired;
@@ -53,7 +55,7 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
         have = [c["name"] for c in self.rows("PRAGMA table_info(ideas)")]
-        for name, default in (("found", "[]"), ("pitch", ""), ("cost", ""), ("later", "")):
+        for name, default in (("found", "[]"), ("pitch", ""), ("cost", ""), ("later", ""), ("gain", ""), ("plan", ""), ("doubt", "")):
             if name not in have:
                 try:
                     self.write("ALTER TABLE ideas ADD COLUMN %s TEXT DEFAULT '%s'" % (name, default))
@@ -140,6 +142,13 @@ class Store:
                           d["evidence"], d["proposal"], d.get("source", ""), d["metric"], d["expected"],
                           json.dumps([{"text": str(s), "done": False} for s in d.get("steps") or []]))
 
+    # --- the conversation about an idea. who: you, cofounder, or error
+    def talk(self, i):
+        return self.rows("SELECT * FROM talk WHERE idea=? ORDER BY id", i)
+
+    def say(self, i, who, text, offer="", note=""):
+        return self.write("INSERT INTO talk(idea,at,who,text,offer,note) VALUES(?,?,?,?,?,?)", i, now().isoformat(), who, text, offer, note)
+
     def update(self, i, **f):
         self.write("UPDATE ideas SET %s WHERE id=?" % ",".join(k + "=?" for k in f), *(list(f.values()) + [i]))
 
@@ -155,7 +164,7 @@ class Store:
         for i, v in verdicts.items():
             imp, conf, eff = lim(v["impact"]), lim(v["confidence"]), lim(v["effort"])
             score = round(imp * conf / eff, 1)
-            self.update(i, impact=imp, confidence=conf, effort=eff, score=score, critic=v["check"], sharper=v.get("sharper", ""), pitch=v.get("pitch", ""), cost=v.get("cost", ""),
+            self.update(i, impact=imp, confidence=conf, effort=eff, score=score, critic=v["check"], sharper=v.get("sharper", ""),
                         status="parked" if v["verdict"] == "keep" else "killed")
             if v["verdict"] == "keep":
                 kept.append((-score, i))

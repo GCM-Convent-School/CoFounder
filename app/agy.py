@@ -53,14 +53,18 @@ def parse_usage(text):
 
 def weekly_quota():
     """Percentage of the week left, or None when unknown. Raises SignIn when only the person can fix it."""
-    try:
-        p = subprocess.run([binary(), "usage"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
-    except (subprocess.TimeoutExpired, OSError):
-        return None
-    left = parse_usage(p.stdout)
-    if left is None and needs_person(p.stdout + p.stderr):
-        raise SignIn(needs_person(p.stdout + p.stderr))
-    return left
+    for wait in (3, 0):  # now and then it prints nothing; one failed read should not cost an hour
+        try:
+            p = subprocess.run([binary(), "usage"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        left = parse_usage(p.stdout)
+        if left is not None:
+            return left
+        if needs_person(p.stdout + p.stderr):
+            raise SignIn(needs_person(p.stdout + p.stderr))
+        time.sleep(wait)
+    return None
 
 
 def parse_result(stdout):

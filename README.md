@@ -6,7 +6,7 @@ Runs in the background on this Mac, reviews your software projects and brings at
 
 Open **CoFounder** from Spotlight or your Applications folder. It also opens by itself, at most once a day, when you come back to the Mac and something new is waiting (you can turn that off in Settings).
 
-1. **Today**: one decision at a time: yes, tomorrow, or no with a one-tap reason. Add a remark to any of them; it goes to the builder. There is an undo.
+1. **Today**: one decision at a time: yes, tomorrow, or no with a one-tap reason. Add a remark to any of them; it goes to the builder. There is an undo. **Talk it over first** opens a chat about that idea: the answer comes from Antigravity, which checks the code, and when you agree on something you get one button that records it. Nothing happens until you press it.
 2. **Builds**: read the change and tick any reviewer findings you want fixed. Claude fixes only those. Then take the branch yourself if you like it.
 3. **Tell CoFounder something**: a remark for one project or for all of them. The agents read it from their next run.
 
@@ -17,6 +17,7 @@ Open **CoFounder** from Spotlight or your Applications folder. It also opens by 
 | `cofounder pause` / `resume` | stop and start all work |
 | `cofounder review NAME` | review one project now, without waiting for idle time |
 | `cofounder build N` | build accepted idea N now |
+| `cofounder explain` | put waiting ideas that lack it into plain words |
 | `cofounder report` | write this week's report now, without posting it |
 | `cofounder updesk-login` | sign in to UpDesk for the weekly report |
 

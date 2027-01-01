@@ -22,13 +22,15 @@ from store import ACCEPTED, Store
 
 TEXT = {"type": "string"}
 SCORE = {"type": "integer", "minimum": 1, "maximum": 5}
-STEPS = ("update", "measure", "learn", "understand", "scan", "challenge")
+STEPS = ("update", "measure", "learn", "understand", "scan", "challenge", "explain")
 
 # agent: (engine, what it does). The Agents page lists these; each has a prompt file of the same name.
 AGENTS = {
     "brain": ("Antigravity", "Studies a project and writes down how it works"),
     "scan": ("Antigravity", "Looks for improvements in one area at a time"),
     "critic": ("Antigravity", "Tries to kill each idea; only the best survive"),
+    "explain": ("Antigravity", "Puts each idea in plain words: what you get, and the catch"),
+    "talk": ("Antigravity", "Answers you when you talk about an idea"),
     "retro": ("Antigravity", "Turns your decisions and the results into lessons"),
     "shared": ("Antigravity", "Finds lessons that hold for several projects"),
     "build": ("Claude Code", "Writes a change you accepted"),
@@ -96,6 +98,23 @@ def build_queue(store):
     return sorted(waiting, key=lambda i: (not i["build"], i["decided"]))
 
 
+def offers(i):
+    """{what: (button, what it does)}: everything that can be decided about an idea as it stands now."""
+    st, code, out = i["status"], i["kind"] == "code", {}
+    if st == "approved":
+        out["accept"] = ("Add this to the plan", "adds the note to the plan they already accepted")
+    elif st in ("proposed", "rejected", "expired", "parked", "killed", "build_failed"):
+        out["accept"] = ("Yes, build it this way", "accepts the idea; Claude then builds it, following the note") if code else ("Yes, we will do this", "accepts the idea as a checklist for people, with the note")
+    if st == "built":
+        out["fix"] = ("Have Claude change this", "sends the finished change back to Claude to do what the note says, and nothing else")
+    if st in ("proposed", "approved", "built", "build_failed"):
+        out["reject"] = ("No, drop this idea", "rejects the idea; the note is the reason, and CoFounder learns from it")
+    if st in ("proposed", "built"):
+        out["later"] = ("Ask me again tomorrow", "puts the idea away until tomorrow")
+    out["remember"] = ("Remember this rule", "saves the note as a lasting rule for every agent on this project; only for something that holds beyond this idea")
+    return out
+
+
 def should_open(store):
     """True once a day at most, when the person is back at the Mac and something new waits for them."""
     if not store.get("news") or store.get("paused") or setting(store, "open_by_itself") != "Yes" or store.get("opened") == now().date().isoformat():
@@ -159,7 +178,7 @@ class Engine:
         self.store.set("blocked_until:" + who, (now() + datetime.timedelta(hours=1)).isoformat())
         raise Pause(why)
 
-    def ask(self, agent, p, parts, schema, cwd, division=""):
+    def ask(self, agent, p, parts, schema, cwd, division="", minutes=15):
         """One logged Antigravity job, retried once when the answer comes back empty or broken."""
         text = "\n\n".join(parts)
         for attempt in (1, 2):
@@ -167,7 +186,7 @@ class Engine:
             model = setting(st, "model_" + ("retro" if agent == "shared" else agent))
             start = now()
             try:
-                ans, info = agy.run(text, model, cwd, schema)
+                ans, info = agy.run(text, model, cwd, schema, minutes=minutes)
                 st.log(agent, True, p["slug"] if p else "", "agy", division, model, info["tokens"], info["secs"])
                 return ans
             except agy.SignIn as e:
@@ -310,13 +329,68 @@ class Engine:
         if setting(self.store, "model_critic") == setting(self.store, "model_scan"):
             raise RuntimeError("The model that challenges ideas must differ from the one that finds them. Change it in Settings.")
         listing = [{k: i[k] for k in ("id", "division", "kind", "title", "problem", "evidence", "proposal", "source", "metric", "expected", "steps")} for i in new]
-        verdict = obj(id={"type": "integer"}, verdict={"type": "string", "enum": ["keep", "kill"]}, check=TEXT, sharper=TEXT, pitch=TEXT, cost=TEXT, impact=SCORE, confidence=SCORE, effort=SCORE)
+        verdict = obj(id={"type": "integer"}, verdict={"type": "string", "enum": ["keep", "kill"]}, check=TEXT, sharper=TEXT, impact=SCORE, confidence=SCORE, effort=SCORE)
         ans = self.ask("critic", p, self.context(p) + [self.considered(p), "# Ideas to judge\n" + json.dumps(listing, ensure_ascii=False, indent=1), self.job("critic")],
                        obj(verdicts={"type": "array", "items": verdict}, note=TEXT), self.view(p))
         ids = {i["id"] for i in new}
         # Ideas left unjudged stay "new" and go to the next critic.
         self.store.judge({v["id"]: v for v in ans["verdicts"] if v["id"] in ids}, setting(self.store, "ideas_per_project"))
         self.store.write("UPDATE reviews SET note=? WHERE id=?", ans["note"], r["id"])
+
+    def do_explain(self, p, r=None):
+        """Plain words for the founder. An idea without them is still shown, so a failure here does not hold up the review."""
+        ideas = [i for i in self.store.ideas("proposed", "approved", project=p["slug"]) if not i["gain"]]
+        if not ideas:
+            return
+        self.need_agy()
+        listing = [{k: i[k] for k in ("id", "kind", "title", "problem", "evidence", "proposal", "sharper", "critic", "expected")} for i in ideas]
+        words = obj(id={"type": "integer"}, pitch=TEXT, gain=TEXT, today=TEXT, plan=TEXT, doubt=TEXT)
+        empty = path("empty")  # nothing to read there: this agent only rewrites
+        os.makedirs(empty, exist_ok=True)
+        try:
+            ans = self.ask("explain", p, ["The product is %s. About it: %s" % (p["name"], p["about"] or "unknown"), self.job("explain"),
+                                          "# Ideas\n" + json.dumps(listing, ensure_ascii=False, indent=1)], obj(ideas={"type": "array", "items": words}), empty, minutes=5)
+            ids = {i["id"] for i in ideas}
+            for x in ans["ideas"]:
+                if x["id"] in ids and x["gain"].strip():
+                    self.store.update(x["id"], pitch=x["pitch"].strip(), gain=x["gain"].strip(), cost=x["today"].strip(), plan=x["plan"].strip(), doubt=x["doubt"].strip())
+        except Pause:
+            raise
+        except Exception as e:
+            self.trouble("explain", e, p["slug"])
+
+    # --- talking about one idea
+    def answer(self, i):
+        """Answers the founder's last message. It only ever adds a message: every action waits for a button they press."""
+        said = self.store.talk(i["id"])
+        if not said or said[-1]["who"] != "you":
+            return
+        p, last, name = self.store.project(i["project"]), said[-1]["id"], "talk-%d" % i["id"]
+        try:
+            if not p["send_ok"]:
+                raise Pause("%s is private. Allow its code to go to Antigravity on the Projects page first." % p["name"])
+            self.need_agy()
+            can = offers(i)
+            about = {k: i[k] for k in ("id", "kind", "title", "pitch", "gain", "cost", "plan", "doubt", "problem", "evidence", "proposal", "sharper", "critic", "expected", "impact", "confidence", "effort", "outcome") if i[k]}
+            about.update(status=i["status"], steps=json.loads(i["steps"]), notes_recorded_so_far=i["reason"], reviewer_found=json.loads(i["found"]))
+            parts = self.context(p) + ["# The idea\n" + json.dumps(about, ensure_ascii=False, indent=1)]
+            diff = read(github.folder(p, "diffs", "idea-%d.diff" % i["id"])) if i["branch"] else ""
+            if diff:
+                parts.append("# The finished change, not live yet\n" + safe.scrub(diff[:60000]))
+            parts += ["# The conversation so far\n" + "\n\n".join("%s: %s" % ("Founder" if m["who"] == "you" else "You", safe.scrub(m["text"]) + (" [the founder pressed: %s]" % m["offer"] if m["used"] else ""))
+                                                                 for m in said[-20:] if m["who"] != "error"),
+                      self.job("talk", offers="\n".join("- %s: %s" % (k, v[1]) for k, v in can.items()))]
+            ans = self.ask("talk", p, parts, obj(reply=TEXT, offer={"type": "string", "enum": ["none"] + list(can)}, note=TEXT), self.view(p, name=name), minutes=4)
+            new = ("cofounder", ans["reply"].strip(), ans["offer"] if ans["offer"] in can and (ans["note"].strip() or ans["offer"] == "later") else "", ans["note"].strip()[:2000])
+        except (Pause, agy.AgyError) as e:
+            new = ("error", str(e) if isinstance(e, Pause) else "No answer came back this time.", "", "")
+        except Exception as e:
+            self.trouble("talk", e, p["slug"])
+            new = ("error", "Something went wrong on this Mac. Details are in the log.", "", "")
+        finally:
+            shutil.rmtree(github.folder(p, name), ignore_errors=True)
+        if self.store.talk(i["id"])[-1]["id"] == last:
+            self.store.say(i["id"], *new)
 
     def review(self, r):
         p = self.store.project(r["project"])
@@ -683,7 +757,7 @@ def write_report(store, week, again=False):
         ideas = [i for i in waiting if i["created"] >= r["started"]]
         total += len(waiting)
         lines.append("**%s**" % names[r["project"]])
-        lines += ["- [%s](%s/idea/%d)" % (re.sub(r"[\[\]\\]", "", i["title"]), link, i["id"]) for i in ideas] or ["- Nothing new worth your time this week."]
+        lines += ["- [%s](%s/idea/%d)" % (re.sub(r"[\[\]\\]", "", i["pitch"] or i["title"]), link, i["id"]) for i in ideas] or ["- Nothing new worth your time this week."]
         if len(waiting) > len(ideas):
             lines.append("- %d from an earlier review still waiting" % (len(waiting) - len(ideas)))
         lines.append("")
@@ -691,7 +765,7 @@ def write_report(store, week, again=False):
     title = "CoFounder, week of %d %s: %d improvement%s to decide" % (day.day, day.strftime("%b %Y"), total, "" if total == 1 else "s")
     built = store.ideas("built")
     if built:
-        lines += ["**Built, ready for you to review**"] + ["- [%s](%s/idea/%d)%s" % (re.sub(r"[\[\]\\]", "", i["title"]), link, i["id"], ", with %d reviewer findings to decide" % len(json.loads(i["found"])) if i["found"] != "[]" else "") for i in built] + [""]
+        lines += ["**Built, ready for you to review**"] + ["- [%s](%s/idea/%d)%s" % (re.sub(r"[\[\]\\]", "", i["pitch"] or i["title"]), link, i["id"], ", with %d reviewer findings to decide" % len(json.loads(i["found"])) if i["found"] != "[]" else "") for i in built] + [""]
     lines.append("Decide in the dashboard: %s (opens on your Mac only)" % link)
     n = store.write("INSERT INTO reports(created,week,title,body) VALUES(?,?,?,?)", now().isoformat(), week, title, "\n".join(lines))
     for r in reviews:
