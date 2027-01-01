@@ -18,7 +18,7 @@ class Loop(unittest.TestCase):
         agy.weekly_quota, claude.signed_in = lambda: 90, lambda: ""
         github.gh, checks.fetch_dependencies = lambda *a: "2", lambda *a: []
         engine.Engine.notify = lambda self, t: None
-        self.prompts, self.strict, self.approve, self.gain, self.reply = [], False, [True], "Less typing", {}
+        self.prompts, self.strict, self.approve, self.gain = [], False, [True], "Less typing"
         agy.run, claude.run = self.agy, self.claude
         checks.run = lambda tree, pd: {"tests": "" if "a + b" in read(tree + "/add.py") or not self.strict else "assert -1 == 3"}
         self.fix = lambda d: save(d + "/add.py", "def add(a, b):\n    return a + b\n")
@@ -30,11 +30,10 @@ class Loop(unittest.TestCase):
             setattr(m, n, f)
         self.s.close()
 
-    def agy(self, text, model, cwd, schema, minutes=15):
+    def agy(self, text, model, cwd, schema, minutes=15, on_step=None):
+        on_step and on_step("Reading add.py")
         self.prompts.append(text)
         keys, info = set(schema["properties"]), {"tokens": 10, "secs": 1}
-        if "reply" in keys:
-            return self.reply, info
         if "ideas" in keys and "gain" in schema["properties"]["ideas"]["items"]["properties"]:
             s = store_reader()
             ids = [i["id"] for i in s.ideas("proposed", "approved")]
@@ -52,7 +51,7 @@ class Loop(unittest.TestCase):
             return {"approve": ok, "problems": [] if ok else ["add.py:2 wrong"]}, info
         return {"markdown": "```markdown\n- text\n```"}, info
 
-    def claude(self, text, model, cwd, minutes=25):
+    def claude(self, text, model, cwd, minutes=25, on_step=None):
         self.prompts.append(text)
         self.edits.pop(0)(cwd)
         return "Adds properly now.", {"tokens": 5, "secs": 1}
@@ -78,31 +77,6 @@ class Loop(unittest.TestCase):
         self.gain = "Less typing"
         self.e.do_explain(self.p)
         self.assertEqual({(i["pitch"], i["gain"], i["doubt"]) for i in self.s.ideas("proposed")}, {("Short", "Less typing", "d")})
-
-    def test_talking_only_adds_messages(self):
-        i = self.s.add_idea("demo", "x", idea("Talk"))
-        self.s.update(i, status="proposed", reason="")
-        self.s.say(i, "you", "Mail me at someone@real-school.in. Is it worth it?")
-        self.reply = {"reply": "Yes.", "offer": "accept", "note": "Only for phones."}
-        self.e.answer(self.s.idea(i))
-        m = self.s.talk(i)[-1]
-        self.assertEqual((m["who"], m["text"], m["offer"], m["note"]), ("cofounder", "Yes.", "accept", "Only for phones."))
-        self.assertEqual(self.s.idea(i)["status"], "proposed")
-        self.assertIn("Is it worth it?", self.prompts[-1])
-        self.assertNotIn("someone@real-school.in", self.prompts[-1])
-        self.assertFalse(os.path.exists(github.folder(self.p, "talk-%d" % i)))
-        n = len(self.prompts)
-        self.e.answer(self.s.idea(i))  # nothing new was said
-        self.assertEqual(len(self.prompts), n)
-        self.s.say(i, "you", "Fix it then")
-        self.reply = {"reply": "No.", "offer": "fix", "note": "x"}  # there is no build to fix
-        self.e.answer(self.s.idea(i))
-        self.assertEqual(self.s.talk(i)[-1]["offer"], "")
-        self.s.set_project("demo", send_ok=0)
-        self.s.say(i, "you", "And now?")
-        n = len(self.prompts)
-        self.e.answer(self.s.idea(i))
-        self.assertEqual((self.s.talk(i)[-1]["who"], len(self.prompts)), ("error", n))
 
     def test_coming_back_stops_after_the_step_and_later_resumes(self):
         self.e.forced, calls = False, []

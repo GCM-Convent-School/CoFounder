@@ -18,7 +18,7 @@ import sense
 import updesk
 from conf import (DAYS, EXPIRE_DAYS, HOME, MAX_CHANGED_LINES, MAX_WAITING, MEASURE_AFTER_DAYS, PORT, SCANS_PER_REVIEW, ago, now, path,
                   plain_markdown, read, save, setting, sh)
-from store import ACCEPTED, Store
+from store import ACCEPTED, Job, Store
 
 TEXT = {"type": "string"}
 SCORE = {"type": "integer", "minimum": 1, "maximum": 5}
@@ -30,7 +30,8 @@ AGENTS = {
     "scan": ("Antigravity", "Looks for improvements in one area at a time"),
     "critic": ("Antigravity", "Tries to kill each idea; only the best survive"),
     "explain": ("Antigravity", "Puts each idea in plain words: what you get, and the catch"),
-    "talk": ("Antigravity", "Answers you when you talk about an idea"),
+    "talk": ("Antigravity", "Talks an idea through with you, reading the code as it goes"),
+    "desk": ("Antigravity", "Your chief of staff: knows every project and what comes next"),
     "retro": ("Antigravity", "Turns your decisions and the results into lessons"),
     "shared": ("Antigravity", "Finds lessons that hold for several projects"),
     "build": ("Claude Code", "Writes a change you accepted"),
@@ -115,6 +116,25 @@ def offers(i):
     return out
 
 
+def desk_offers(store):
+    """The same decisions for every open idea at once, plus the work you can start by hand."""
+    out, queue = {}, [i["id"] for i in build_queue(store)]
+    for i in store.ideas("proposed", "approved", "built", "build_failed"):
+        what = i["pitch"] or i["title"]
+        if not store.project(i["project"])["send_ok"]:
+            continue
+        for k, v in offers(i).items():
+            if k != "remember":
+                out["%s %d" % (k, i["id"])] = ("%s: %s" % (v[0], what), v[1])
+        if i["id"] in queue and not i["build"]:
+            out["build %d" % i["id"]] = ("Build now: %s" % what, "starts Claude on this accepted idea now; one build a day at most")
+    for p in store.projects():
+        if p["enabled"] and p["send_ok"]:
+            out["review " + p["slug"]] = ("Review %s now" % p["name"], "sends the agents through this project now; takes 5 to 10 minutes and part of the weekly quota")
+    out["remember"] = ("Remember this rule", "saves the note as a lasting rule for every agent on every project")
+    return out
+
+
 def should_open(store):
     """True once a day at most, when the person is back at the Mac and something new waits for them."""
     if not store.get("news") or store.get("paused") or setting(store, "open_by_itself") != "Yes" or store.get("opened") == now().date().isoformat():
@@ -150,15 +170,18 @@ class Engine:
 
     def checkpoint(self):
         """Called between steps. Work you started yourself does not wait for the Mac to be idle."""
-        why = "" if self.forced else why_wait(self.store)
+        why = "You stopped it" if self.store.get("stop") else "" if self.forced else why_wait(self.store)
         if why:
             raise Pause(why)
 
     # --- Antigravity
-    def need_agy(self):
+    def need_agy(self, recent=0):
         """Stops the work when Antigravity is signed out or too little of its weekly quota is left."""
         if self.quota_at and (now() - self.quota_at).total_seconds() < 300:
             return
+        left = self.store.get("quota")
+        if recent and left.isdigit() and int(left) >= setting(self.store, "agy_min_quota") and self.store.get("quota_at") > ago(seconds=recent):
+            return  # read a moment ago: a conversation should not wait for it again
         try:
             left = agy.weekly_quota()
         except agy.SignIn as e:
@@ -184,9 +207,10 @@ class Engine:
         for attempt in (1, 2):
             st = Store(path("state.db"))  # scans run in threads; sqlite connections do not cross them
             model = setting(st, "model_" + ("retro" if agent == "shared" else agent))
-            start = now()
+            start, job = now(), Job(st, agent, p["slug"] if p else "", division=division, model=model)
             try:
-                ans, info = agy.run(text, model, cwd, schema, minutes=minutes)
+                ans, info = agy.run(text, model, cwd, schema, minutes=minutes, on_step=job.step)
+                job.end(True)
                 st.log(agent, True, p["slug"] if p else "", "agy", division, model, info["tokens"], info["secs"])
                 return ans
             except agy.SignIn as e:
@@ -197,6 +221,8 @@ class Engine:
                     raise
                 text += "\n\nYour previous attempt ended without an answer (%s). Do not repeat what caused it." % safe.scrub(str(e))
             finally:
+                if st.one("SELECT 1 FROM jobs WHERE id=? AND ended=''", job.id):
+                    job.end(False)
                 st.close()
 
     # --- what every agent is told
@@ -359,38 +385,45 @@ class Engine:
         except Exception as e:
             self.trouble("explain", e, p["slug"])
 
-    # --- talking about one idea
-    def answer(self, i):
-        """Answers the founder's last message. It only ever adds a message: every action waits for a button they press."""
-        said = self.store.talk(i["id"])
-        if not said or said[-1]["who"] != "you":
-            return
-        p, last, name = self.store.project(i["project"]), said[-1]["id"], "talk-%d" % i["id"]
-        try:
-            if not p["send_ok"]:
-                raise Pause("%s is private. Allow its code to go to Antigravity on the Projects page first." % p["name"])
-            self.need_agy()
-            can = offers(i)
-            about = {k: i[k] for k in ("id", "kind", "title", "pitch", "gain", "cost", "plan", "doubt", "problem", "evidence", "proposal", "sharper", "critic", "expected", "impact", "confidence", "effort", "outcome") if i[k]}
-            about.update(status=i["status"], steps=json.loads(i["steps"]), notes_recorded_so_far=i["reason"], reviewer_found=json.loads(i["found"]))
-            parts = self.context(p) + ["# The idea\n" + json.dumps(about, ensure_ascii=False, indent=1)]
-            diff = read(github.folder(p, "diffs", "idea-%d.diff" % i["id"])) if i["branch"] else ""
-            if diff:
-                parts.append("# The finished change, not live yet\n" + safe.scrub(diff[:60000]))
-            parts += ["# The conversation so far\n" + "\n\n".join("%s: %s" % ("Founder" if m["who"] == "you" else "You", safe.scrub(m["text"]) + (" [the founder pressed: %s]" % m["offer"] if m["used"] else ""))
-                                                                 for m in said[-20:] if m["who"] != "error"),
-                      self.job("talk", offers="\n".join("- %s: %s" % (k, v[1]) for k, v in can.items()))]
-            ans = self.ask("talk", p, parts, obj(reply=TEXT, offer={"type": "string", "enum": ["none"] + list(can)}, note=TEXT), self.view(p, name=name), minutes=4)
-            new = ("cofounder", ans["reply"].strip(), ans["offer"] if ans["offer"] in can and (ans["note"].strip() or ans["offer"] == "later") else "", ans["note"].strip()[:2000])
-        except (Pause, agy.AgyError) as e:
-            new = ("error", str(e) if isinstance(e, Pause) else "No answer came back this time.", "", "")
-        except Exception as e:
-            self.trouble("talk", e, p["slug"])
-            new = ("error", "Something went wrong on this Mac. Details are in the log.", "", "")
-        finally:
-            shutil.rmtree(github.folder(p, name), ignore_errors=True)
-        if self.store.talk(i["id"])[-1]["id"] == last:
-            self.store.say(i["id"], *new)
+    # --- what the conversations are told. Nothing here acts: every action waits for a button the founder presses.
+    def talk_text(self, i, can, first):
+        """The next message for the session about one idea. Only a fresh session is told everything."""
+        said, last = self.store.talk(i["id"]), lambda m: safe.scrub(m["text"])
+        standing = {"status": i["status"], "notes_recorded_so_far": i["reason"]}
+        buttons = agy.prompt("button", offers="\n".join("- %s: %s" % (k, v[1]) for k, v in can.items()))
+        if not first:
+            return "Where the idea stands now: %s\n\n%s\n\nThe founder says:\n%s" % (json.dumps(standing, ensure_ascii=False), buttons, last(said[-1]))
+        p = self.store.project(i["project"])
+        about = {k: i[k] for k in ("id", "kind", "title", "pitch", "gain", "cost", "plan", "doubt", "problem", "evidence", "proposal", "sharper", "critic", "expected", "impact", "confidence", "effort", "outcome") if i[k]}
+        about.update(standing, steps=json.loads(i["steps"]), reviewer_found=json.loads(i["found"]))
+        parts = self.context(p) + ["# The idea\n" + json.dumps(about, ensure_ascii=False, indent=1)]
+        diff = read(github.folder(p, "diffs", "idea-%d.diff" % i["id"])) if i["branch"] else ""
+        if diff:
+            parts.append("# The finished change, not live yet\n" + safe.scrub(diff[:60000]))
+        return "\n\n".join(parts + [self.job("talk"), buttons, self.transcript(said)])
+
+    def transcript(self, said):
+        lines = ["%s: %s%s" % ("Founder" if m["who"] == "you" else "You", safe.scrub(m["text"]), " [the founder pressed: %s]" % m["used"] if m["used"] else "") for m in said[-20:] if m["who"] != "error"]
+        return "# The conversation so far. Answer the last message\n" + "\n\n".join(lines)
+
+    def desk_text(self, can, first):
+        s, said = self.store, self.store.talk(0)
+        ok = {p["slug"]: p for p in s.projects() if p["send_ok"]}
+        short = lambda i: {"number": i["id"], "project": ok[i["project"]]["name"], "what": i["pitch"] or i["title"], "gain": i["gain"], "catch": i["doubt"], "status": i["status"],
+                           "who": "Claude" if i["kind"] == "code" else "people", "impact": i["impact"], "confidence": i["confidence"], "effort": i["effort"], "notes": i["reason"], "outcome": i["outcome"]}
+        desk = {"today": now().strftime("%A %d %B %Y, %H:%M"), "ideas": [short(i) for i in s.ideas("proposed", "approved", "built", "build_failed", "shipped", "measured") if i["project"] in ok],
+                "build_order": [i["id"] for i in build_queue(s)], "next_reviews": [ok[x]["name"] for x in due(s) if x in ok],
+                "working_now": ["%s on %s" % (j["agent"], j["project"]) for j in s.working() if j["agent"] != "talk"], "background_work": why_wait(s) or "may run now",
+                "private_projects_waiting_for_permission": sum(1 for p in s.projects() if not p["send_ok"])}
+        buttons = agy.prompt("button", offers="\n".join("- %s: %s" % (k, v[1]) for k, v in can.items()))
+        state = "# The desk right now\n" + json.dumps(desk, ensure_ascii=False, indent=1)
+        if not first:
+            return "%s\n\n%s\n\nThe founder says:\n%s" % (state, buttons, safe.scrub(said[-1]["text"]))
+        projects = []
+        for slug, p in ok.items():
+            snap, r = s.snapshot(slug), s.one("SELECT note FROM reviews WHERE project=? AND note!='' ORDER BY id DESC", slug)
+            projects.append("## %s\n%s\nReviewed: %s\nMeasured: %s\nLast review said: %s" % (p["name"], p["about"] or "", p["reviewed"] or "not yet", json.dumps(snap["metrics"]) if snap else "not yet", r["note"] if r else "nothing yet"))
+        return "\n\n".join(["# Projects\n" + "\n\n".join(projects), "# What the founder told all agents\n" + read(path("notes.md"), "Nothing."), state, self.job("desk"), buttons, self.transcript(said)])
 
     def review(self, r):
         p = self.store.project(r["project"])
@@ -541,14 +574,18 @@ class Engine:
         if s["fails"]:
             parts.append("# Your earlier attempt is already in the files, but it is not ready\nFix these problems and change nothing else. If you notice other problems, leave them and name them in your summary:\n\n" + "\n\n".join(s["fails"]))
         model = setting(self.store, "model_build")
+        job = Job(self.store, "build", p["slug"], i["id"], model=model)
         try:
-            s["summary"], info = claude.run("\n\n".join(x for x in parts if x), model, copy)
+            s["summary"], info = claude.run("\n\n".join(x for x in parts if x), model, copy, on_step=job.step)
+            job.end(True)
             self.store.log("build", True, p["slug"], "claude", str(i["id"]), model, info["tokens"], info["secs"])
         except claude.SignIn:
             raise
         except claude.ClaudeError as e:
             self.store.log("build", False, p["slug"], "claude", str(i["id"]), model, error=safe.scrub(str(e)))
             raise
+        finally:
+            self.store.write("UPDATE jobs SET ended=? WHERE id=? AND ended=''", now().isoformat(), job.id)
         s["phase"] = "check"
 
     def build_check(self, p, i, s, tree, copy, branch):

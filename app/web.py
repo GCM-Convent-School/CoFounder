@@ -7,13 +7,18 @@ import json
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
+import threading
+import time
 import urllib.parse
 
 import agy
 import engine
 import github
+import harbour
+import live
 import sense
 from conf import APP, DAYS, PORT, SETTINGS, check_setting, now, path, read, save, setting
 from store import Store
@@ -24,48 +29,16 @@ STATUS = {"new": "Not judged yet", "parked": "Good, but not among the best", "ki
           "approved": "Accepted", "rejected": "Rejected", "expired": "Expired", "built": "Built, ready to review", "build_failed": "Build failed",
           "shipped": "Shipped, being measured", "measured": "Measured"}
 
-CSS = """
-:root{--bg:#f6f5f1;--card:#fff;--soft:#eeece6;--ink:#1b1b19;--dim:#62615a;--line:#dcdad2;--act:#0f5c4a;--on:#fff;--good:#0f5c4a;--bad:#a3341d}
-@media(prefers-color-scheme:dark){:root{--bg:#131412;--card:#1c1e1b;--soft:#272925;--ink:#efeee9;--dim:#a5a49b;--line:#363832;--act:#7fd6b8;--on:#0b2a21;--good:#7fd6b8;--bad:#ff9d88}}
-*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}@view-transition{navigation:auto}
-body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.5 system-ui,sans-serif;overflow-wrap:anywhere}
-a{color:var(--act)}nav{border-bottom:1px solid var(--line)}nav div{max-width:720px;margin:auto;display:flex;flex-wrap:wrap;padding:0 8px}
-nav a{padding:14px 10px;color:var(--dim);text-decoration:none;white-space:nowrap;font-size:16px}nav a[aria-current]{color:var(--ink);font-weight:600;box-shadow:inset 0 -2px var(--act)}
-nav b{font-weight:600;color:var(--act)}
-main{max-width:720px;margin:auto;padding:24px 16px 72px}h1{font-size:26px;line-height:1.25;margin:4px 0 8px}h2{font-size:19px;margin:40px 0 8px}h3{font-size:17px;line-height:1.35;margin:2px 0 6px}
-p{margin:8px 0}.dim{color:var(--dim);font-size:15px}.good{color:var(--good)}.bad{color:var(--bad)}
-.box,.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin:0 0 16px}.warn{background:var(--card);border:1px solid var(--bad);border-radius:12px;padding:12px 16px;margin:12px 0}
-.row{border-top:1px solid var(--line);padding:12px 0;display:flex;gap:12px;justify-content:space-between;align-items:center}.row>div{min-width:0}.row:last-of-type{border-bottom:1px solid var(--line)}
-label{display:block;font-size:15px;color:var(--dim);margin:12px 0 4px}textarea,input[type=text],input[type=number],select{width:100%;font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--dim);border-radius:8px;padding:10px}
-textarea{min-height:76px;resize:vertical}button,a.btn{font:inherit;min-height:48px;padding:10px 18px;border-radius:8px;border:1px solid var(--dim);background:var(--card);color:var(--ink);cursor:pointer}
-a.btn{display:inline-flex;align-items:center;text-decoration:none}button:hover,a.btn:hover{border-color:var(--ink)}
-button.main,a.btn.main{background:var(--act);border-color:var(--act);color:var(--on);font-weight:600}.acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}form.in{flex:none}
-:focus-visible{outline:2px solid var(--act);outline-offset:2px}summary{cursor:pointer;color:var(--act);padding:10px 0}
-pre{white-space:pre-wrap;font:15px/1.5 system-ui,sans-serif;margin:4px 0}pre.code{font:12.5px/1.5 ui-monospace,monospace;background:var(--soft);padding:12px;border-radius:8px;white-space:pre;overflow-x:auto;overflow-wrap:normal}
-table{width:100%;border-collapse:collapse}td,th{text-align:left;font-weight:400;padding:8px 8px 8px 0;border-top:1px solid var(--line);vertical-align:top}td.t{white-space:nowrap;padding-right:16px}td.n{text-align:right;white-space:nowrap;padding-right:0;font-variant-numeric:tabular-nums}
-label.pick{display:flex;gap:12px;color:var(--ink);font-size:16px;border-top:1px solid var(--line);padding:12px 0;margin:0;cursor:pointer}.pick input{flex:none;width:20px;height:20px;margin:2px 0}
-.wide{overflow-x:auto}dl{margin:8px 0}dt{color:var(--dim);font-size:15px;margin-top:12px}dd{margin:0;white-space:pre-wrap}
-.top{display:flex;justify-content:space-between;gap:12px;align-items:baseline}progress{appearance:none;-webkit-appearance:none;display:block;width:100%;height:6px;border:0;border-radius:3px;background:var(--soft);margin:8px 0 20px;overflow:hidden}
-progress::-webkit-progress-bar{background:var(--soft)}progress::-webkit-progress-value{background:var(--act)}progress::-moz-progress-bar{background:var(--act)}
-.card{padding:24px;view-transition-name:card}.card h1{font-size:30px;line-height:1.2;letter-spacing:-.01em;margin:6px 0 12px;text-wrap:balance}.card details{border-top:1px solid var(--line);margin-top:16px}.card details+details{margin-top:0}
-.facts{display:flex;flex-wrap:wrap;gap:6px 20px;padding:0;margin:16px 0;list-style:none;font-size:16px}.card .acts button{flex:1 1 auto}.card .acts button.main{flex:2 1 220px}
-.why{display:grid;gap:8px;padding-bottom:8px}.why button{text-align:left}
-.plain{margin:16px 0}.plain dt{margin-top:14px;font-weight:600}.plain dd{font-size:18px;line-height:1.45}
-.msg{max-width:88%;border-radius:14px;padding:12px 16px;margin:0 0 12px;white-space:pre-wrap;background:var(--card);border:1px solid var(--line)}.msg.you{margin-left:auto;background:var(--soft);border-color:var(--soft)}
-.offer{border:1px solid var(--act);border-radius:12px;padding:12px 16px 16px;margin:0 0 20px;max-width:88%}.offer p{white-space:pre-wrap}#end{scroll-margin-top:16px}.asks{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0}
-.flash{display:flex;justify-content:space-between;align-items:center;gap:12px;background:var(--soft);border-radius:12px;padding:10px 10px 10px 16px;margin:0 0 20px}.flash p{margin:0}
-@media(min-width:560px){.why{grid-template-columns:1fr 1fr}.card{padding:32px}}
-@media(prefers-reduced-motion:reduce){@view-transition{navigation:none}}
-"""
-NAV = (("/", "Today"), ("/ideas", "Ideas"), ("/builds", "Builds"), ("/projects", "Projects"), ("/more", "More"))
-MORE = (("/report", "Weekly report", "What was found this week, and posting it to UpDesk"), ("/agents", "Agents", "What each agent is told, and your remarks for it"),
-        ("/log", "Log", "Every job, failure and token used"), ("/settings", "Settings", "Timing, limits, models, and pausing the background work"))
+NAV = (("/", "Home"), ("/decide", "Decide"), ("/builds", "Builds"), ("/projects", "Projects"), ("/agents", "Team"), ("/more", "More"))
+TEAM = {"desk": "Chief of staff", "talk": "Partner", "scan": "Scout", "critic": "Skeptic", "explain": "Explainer", "brain": "Analyst", "retro": "Coach", "shared": "Librarian", "build": "Builder", "review": "Reviewer"}
+HUE = {a: n for n, a in enumerate(TEAM)}
+MORE = (("/ideas", "All ideas", "Every idea so far and what became of it"), ("/report", "Weekly report", "What was found this week, and posting it to UpDesk"),         ("/log", "Log", "Every job, failure and token used"), ("/settings", "Settings", "Timing, limits, models, and pausing the background work"))
 # One tap is enough to say no. Each of these teaches the agents something different.
 REASONS = ("Not important enough now", "Too big for what it gives", "We already have this", "I don't believe the evidence", "Not how we want to do it")
 
 
 ASKS = ("Explain it more simply", "What could go wrong?", "Is there a smaller version?", "Should we do this now?")
-TALK_MINUTES = 11  # two tries of four minutes, and some room. After that the answer is not coming.
+DESK_ASKS = ("What should I do first today?", "What is the quickest win?", "Which project needs me most?")
 
 
 class Problem(Exception):
@@ -123,13 +96,125 @@ class Pages:
         hidden = "".join('<input type="hidden" name="%s" value="%s">' % (e(k), e(v)) for k, v in fields.items())
         return self.form(action, '%s<button%s>%s</button>' % (hidden, ' class="main"' if main else "", e(label)), "in")
 
-    def page(self, title, here, body, refresh=""):
+    def nav(self, here=""):
         here = "/more" if here in [m[0] for m in MORE] else here
         n = len(self.waiting())
-        nav = "".join('<a href="%s"%s>%s%s</a>' % (u, ' aria-current="page"' if u == here else "", t, " <b>%d</b>" % n if u == "/" and n else "") for u, t in NAV)
+        return "".join('<a href="%s"%s>%s%s</a>' % (u, ' aria-current="page"' if u == here else "", t, " <b>%d</b>" % n if u == "/decide" and n else "") for u, t in NAV)
+
+    def page(self, title, here, body, idea=None, wide=False):
+        """Every page: the work on the left and the conversation on the right, about this idea or about everything."""
+        parts = self.parts()
         return ('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-                '%s<title>%s · CoFounder</title><link rel="stylesheet" href="/style.css"></head><body><nav aria-label="Pages"><div>%s</div></nav><main>%s</main></body></html>'
-                % ('<meta http-equiv="refresh" content="3;url=%s">' % e(refresh) if refresh else "", e(title), nav, body))
+                '<title>%s · CoFounder</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head><body>'
+                '<header><a class="brand" href="/">%s CoFounder</a><nav id="nav" aria-label="Pages">%s</nav><div id="team">%s</div><div id="mac">%s</div></header>'
+                '<div class="shell"><main id="main"%s>%s</main>%s</div><div id="toast" role="status" hidden></div></body></html>'
+                % (e(title), harbour.MARK, self.nav(here), parts["team"], parts["mac"], ' class="widep"' if wide else "", body, self.chat(idea)))
+
+    # --- the parts that change by themselves. /live sends each again when it is different.
+    def parts(self):
+        jobs = self.s.working()
+        on = {("desk" if j["agent"] == "talk" and not j["idea"] else j["agent"]) for j in jobs}
+        team = "".join('<a href="/agents#%s" title="%s%s" aria-label="%s" class="c%d%s">%s</a>' % (a, t, ", working now" if a in on else "", t, HUE[a], " on" if a in on else "", harbour.glyph(a)) for a, t in TEAM.items())
+        why, busy = mac(self.s), [j for j in jobs if j["agent"] != "talk"]
+        doing = bool(busy) or bool(self.s.get("doing"))
+        q = self.s.get("quota")
+        state = "<span>%s</span>%s" % ("Working" if doing else "Paused" if self.s.get("paused") else "Idle", "<span>%s%% of the week left</span>" % e(q) if q else "")
+        return {"team": team, "mac": state, "now": self.now(busy, doing, why), "flow": self.flow(), "beam": harbour.BEAM if doing else ""}
+
+    def now(self, jobs, doing, why):
+        """Who is working on what, step by step."""
+        b = []
+        for j in jobs:
+            idea = self.s.idea(j["idea"]) if j["idea"] else None
+            b.append('<div class="box now"><div class="top"><div class="who"><span class="face c%d">%s</span><b>%s <span>on %s</span></b></div><span class="dim" data-since="%d"></span></div><p>%s</p><ol class="steps">%s</ol></div>' % (
+                HUE.get(j["agent"], 0), harbour.glyph(j["agent"] if j["agent"] in TEAM else "scan"), e(TEAM.get(j["agent"], j["agent"])), e(self.names.get(j["project"], "all projects")), datetime.datetime.fromisoformat(j["at"]).timestamp(),
+                e((idea["pitch"] or idea["title"]) if idea else (engine.AGENTS[j["agent"]][1] + (": " + j["division"].replace("-", " ") if j["division"] else ""))), "".join("<li>%s</li>" % e(x) for x in j["steps"][-5:])))
+        if doing:
+            stop = '<p class="dim">Stopping after this step.</p>' if self.s.get("stop") else self.button("/stop", "Stop after this step")
+            return "".join(b) + ('<p class="dim">%s</p>' % e(self.s.get("doing")) if self.s.get("doing") else "") + stop
+        q = engine.build_queue(self.s)
+        nxt = [x for x in engine.due(self.s)]
+        acts = (self.button("/idea/%d/build" % q[0]["id"], "Build it now", True, back="home") if q and engine.Engine(self.s).may_build(q[0]) else "") + (self.button("/project/%s/review" % nxt[0], "Review %s now" % self.names[nxt[0]], back="home") if nxt else "")
+        line = "Next for Claude: %s." % (q[0]["pitch"] or q[0]["title"]) if q else "Next review: %s." % self.names[nxt[0]] if nxt else "Every project was reviewed this week."
+        return '<div class="box"><b>The team is waiting</b><p>%s %s</p><div class="acts">%s</div></div>' % (e(line), e(why + "." if why else "It starts within two minutes."), acts)
+
+    def flow(self):
+        """Every piece of work, by how far it has come."""
+        s, left = self.s, self.waiting()
+        task = lambda i, extra="": '<a class="task c%d" href="/idea/%d"><span class="dim">%s%s</span>%s</a>' % (self.hue(i["project"]), i["id"], e(self.names.get(i["project"], i["project"])), e(" · " + extra) if extra else "", e(i["pitch"] or i["title"]))
+        props = [i for i in left if i["status"] == "proposed"]
+        going = [(i, "building: " + json.loads(i["build"]).get("phase", "starting") if i["build"] else "Claude, next in line" if n == 0 else "Claude, number %d" % (n + 1)) for n, i in enumerate(engine.build_queue(s))]
+        for i in s.ideas("approved"):
+            if i["kind"] == "people":
+                st = json.loads(i["steps"])
+                going.append((i, "you: %d of %d steps done" % (sum(x["done"] for x in st), len(st))))
+        check = [(i, "%d to decide" % len(json.loads(i["found"])) if i["found"] != "[]" else "ready") for i in s.ideas("built")] + [(i, "could not be built") for i in s.ideas("build_failed")]
+        live = [(i, "live since " + day(i["shipped"])) for i in s.ideas("shipped")] + [(i, i["outcome"][:60]) for i in s.ideas("measured")]
+        stages = (("Decide", [(i, "") for i in props], "Nothing to decide"), ("In progress", going, "Nothing accepted yet"), ("Ready for you to check", check, "No finished builds"), ("Live and measured", live, "Results appear 14 days after something goes live"))
+        out = []
+        for name, rows, none in stages:
+            more = '<a class="dim" href="/%s">%d more</a>' % ("decide" if name == "Decide" else "builds", len(rows) - 4) if len(rows) > 4 else ""
+            out.append('<section class="stage"><h3>%s<span>%d</span></h3>%s%s</section>' % (name, len(rows), "".join(task(*x) for x in rows[:4]) or '<div class="none">%s</div>' % none, more))
+        return "".join(out)
+
+    def hue(self, slug):
+        """Each project keeps one colour everywhere."""
+        return sorted(self.names).index(slug) % 10 if slug in self.names else 0
+
+    def boats(self):
+        rows = [(len(self.s.ideas("proposed", "built", project=p["slug"])), p) for p in self.s.projects() if p["enabled"]]
+        rows.sort(key=lambda x: (-x[0], not x[1]["reviewed"], x[1]["name"].lower()))
+        return [("/project/" + p["slug"], p["name"], self.hue(p["slug"]), bool(p["reviewed"]), n) for n, p in rows]
+
+    def home(self):
+        s, left = self.s, self.waiting()
+        props, built = [i for i in left if i["status"] == "proposed"], [i for i in left if i["status"] == "built"]
+        need = " and ".join(x for x in ("%d finished build%s to check" % (len(built), "" if len(built) == 1 else "s") if built else "", "%d decision%s" % (len(props), "" if len(props) == 1 else "s") if props else "") if x)
+        parts = self.parts()
+        b = ['<div class="hero %s">%s<div class="say"><h1>%s</h1>%s</div></div>' % (
+                 harbour.sky(now().hour), harbour.scene(self.boats(), now().hour, bool(parts["beam"])), "%s waiting for you" % need if need else "Nothing needs you right now",
+                 '<div class="acts"><a class="btn main" href="/decide">Start deciding</a><a class="btn talkto" href="#chat">Talk to CoFounder</a></div>' if need else ""), self.alerts(),
+             '<h2>Working now</h2><div id="now">%s</div><h2>From idea to result</h2><div id="flow" class="flow">%s</div><h2>Your projects</h2><div class="map">' % (parts["now"], parts["flow"])]
+        for p in s.projects():
+            n, r = len(s.ideas("proposed", project=p["slug"])), s.one("SELECT note FROM reviews WHERE project=? AND note!='' ORDER BY id DESC", p["slug"])
+            if not p["enabled"]:
+                line, act = "Switched off", ""
+            elif not p["send_ok"]:
+                line, act = "Private. Its code has not been read.", '<a href="/projects#private">Choose what it may read</a>'
+            elif not p["reviewed"]:
+                line, act = "Not reviewed yet", self.button("/project/%s/review" % p["slug"], "Review now", back="home")
+            else:
+                line, act = "%s · reviewed %s" % ("%d to decide" % n if n else "Nothing to decide", day(p["reviewed"])), ""
+            b.append('<div class="box">%s<h3><a href="/project/%s">%s</a></h3><span>%s</span><span class="dim">%s</span>%s</div>' % (harbour.icon(self.hue(p["slug"]), bool(p["reviewed"] and p["enabled"])), e(p["slug"]), e(p["name"]), e(line), e(self.health(p)), act))
+        return self.page("Home", "/", "".join(b) + "</div>", wide=True)
+
+    # --- the conversation
+    def messages(self, i):
+        key, here = i["id"] if i else 0, "/idea/%d" % i["id"] if i else "/desk"
+        said, can = self.s.talk(key), engine.offers(i) if i else engine.desk_offers(self.s)
+        b = []
+        for m in said[-60:]:
+            steps = json.loads(m["steps"])
+            looked = '<details><summary>%d step%s</summary><ol class="steps">%s</ol></details>' % (len(steps), "" if len(steps) == 1 else "s", "".join("<li>%s</li>" % e(x) for x in steps)) if steps else ""
+            if m["who"] == "error":
+                b.append('<div class="warn">%s</div>' % e(m["text"]))
+                continue
+            b.append('<div class="msg%s">%s%s</div>' % (" you" if m["who"] == "you" else "", looked, e(m["text"])))
+            if m["used"]:
+                b.append('<p class="dim">You chose: %s</p>' % e(m["used"]))
+            elif m["offer"] in can and m is said[-1]:
+                b.append('<div class="offer">%s%s</div>' % ('<div class="dim">This is what will be recorded</div><p>%s</p>' % e(m["note"]) if m["note"] else "", self.button(here + "/offer", can[m["offer"]][0], True, m=m["id"])))
+        asks = [x for x in (ASKS if i else DESK_ASKS) if x not in [m["text"] for m in said[-12:]]]
+        tail = '<div id="asks">%s</div>' % "".join('<button form="ask" name="quick" value="%s" data-ask="%s" formnovalidate>%s</button>' % (e(x), e(x), e(x)) for x in asks) if asks and not live.HUB.busy(key) else ""
+        return '<div id="msgs">%s<div id="live" role="status"></div>%s</div>' % ("".join(b), tail)
+
+    def chat(self, i=None):
+        here = "/idea/%d" % i["id"] if i else "/desk"
+        return ('<aside id="chat" data-key="%d" aria-label="Conversation"><div class="about"><span class="face c%d">%s</span><div><b>%s</b><span class="dim">%s</span></div></div>%s'
+                '<form id="ask" method="post" action="%s/say"><input type="hidden" name="key" value="%s"><textarea id="say" name="text" maxlength="4000" required aria-label="Your message" placeholder="%s"></textarea>'
+                '<div class="acts"><span class="dim">It advises, you decide</span><span><button type="button" id="stop" hidden>Stop</button><button class="main" id="send">Send</button></span></div></form></aside>') % (
+            i["id"] if i else 0, HUE["talk" if i else "desk"], harbour.glyph("talk" if i else "desk"), "Talking about this idea" if i else "Your chief of staff", e(i["pitch"] or i["title"]) if i else "Knows every project and what comes next", self.messages(i), here, e(token()),
+            "Ask, push back, or change the plan" if i else "Ask anything, or say what you want done")
 
     def alerts(self):
         out = []
@@ -185,10 +270,10 @@ class Pages:
             "/tell", '<label for="tell">Your remark</label><textarea id="tell" name="text" maxlength="2000" required></textarea><label for="about">About</label><select id="about" name="about">%s</select>'
                      '<div class="acts"><button>Send remark</button></div>' % opts)
 
-    def today(self, did=0, told=False):
+    def decide_page(self, did=0):
         s, left = self.s, self.waiting()
         done = s.one("SELECT COUNT(*) n FROM ideas WHERE decided>=? AND status IN ('approved','rejected')", now().date().isoformat())["n"]
-        b = [self.flash(did) if did else '<div class="flash" role="status"><p>Remark saved. The agents read it from their next run.</p></div>' if told else ""]
+        b = [self.flash(did) if did else ""]
         for who in ("agy", "claude"):
             if s.get("blocked:" + who):
                 b.append('<div class="warn">%s</div>' % e(s.get("blocked:" + who)))
@@ -203,7 +288,7 @@ class Pages:
         priv = [p["name"] for p in s.projects() if p["enabled"] and not p["send_ok"]]
         if priv and not left:
             b.append("<h2>Not looked at yet</h2><p>%s: private, so CoFounder has not read their code.</p><div class=\"acts\"><a class=\"btn\" href=\"/projects#private\">Choose what it may read</a></div>" % e(", ".join(priv)))
-        return self.page("Today", "/", "".join(b) + self.tell())
+        return self.page("Decide", "/decide", "".join(b), idea=left[0] if left else None)
 
     def card(self, i):
         yes = "Yes, build it" if i["kind"] == "code" else "Yes, we will do this"
@@ -212,52 +297,23 @@ class Pages:
                '<div class="acts"><button class="main" name="do" value="accept">%s</button><button name="do" value="later">Tomorrow</button></div>'
                '<details><summary>No, because…</summary><div class="why">%s</div></details>') % (
                    "What to change, what to watch out for" if i["kind"] == "code" else "Who does it, by when", e(i["reason"]), yes, why)
-        return '<article class="card"><div class="dim">%s</div><h1>%s</h1>%s%s<div class="acts"><a class="btn" href="/idea/%d/talk">%s</a></div>%s<details><summary>Technical details</summary><p class="dim">#%d %s</p>%s%s</details></article>' % (
-            e(self.names.get(i["project"], i["project"])), e(i["pitch"] or i["title"]), self.plain(i), self.facts(i), i["id"], "Carry on talking about it" if self.s.talk(i["id"]) else "Talk it over first",
+        return '<article class="card">%s<h1>%s</h1>%s%s<div class="acts talkto"><a class="btn" href="#chat">Talk it over first</a></div>%s<details><summary>Technical details</summary><p class="dim">#%d %s</p>%s%s</details></article>' % (
+            self.water(i), e(i["pitch"] or i["title"]), self.plain(i), self.facts(i),
             self.form("/idea/%d/decide" % i["id"], ask),
             i["id"], e(i["title"]), '<p class="dim">How we will know it worked: %s</p>' % self.moves(i), self.evidence(i))
+
+    def water(self, i, more=""):
+        return '<div class="water">%s<b>%s%s</b></div>' % (harbour.strip(self.hue(i["project"]), now().hour), e(self.names.get(i["project"], i["project"])), more)
 
     def plain(self, i):
         """The idea in the founder's words: what they get comes first."""
         rows = [("What you get", i["gain"]), ("Today", i["cost"] or i["problem"]), ("What we would do", i["plan"]), ("The catch", i["doubt"])]
         return '<dl class="plain">%s</dl>' % "".join("<dt>%s</dt><dd>%s</dd>" % (k, e(v)) for k, v in rows if v)
 
-    # --- talking about one idea
-    def thinking(self, said):
-        return bool(said) and said[-1]["who"] == "you" and (now() - datetime.datetime.fromisoformat(said[-1]["at"])).total_seconds() < TALK_MINUTES * 60
-
-    def talk(self, i):
-        said, can, here = self.s.talk(i["id"]), engine.offers(i), "/idea/%d" % i["id"]
-        busy = self.thinking(said)
-        b = ['<div class="dim">%s · %s</div><h1>%s</h1>' % (e(self.names.get(i["project"], i["project"])), e(STATUS[i["status"]]), e(i["pitch"] or i["title"])),
-             "<details%s><summary>The idea in short</summary>%s</details>" % ("" if said else " open", self.plain(i))]
-        for m in said:
-            end = ' id="end"' if m is said[-1] else ""
-            if m["who"] == "error":
-                b.append('<div class="warn"%s>%s</div>' % (end, e(m["text"])))
-                continue
-            b.append('<div class="msg%s"%s>%s</div>' % (" you" if m["who"] == "you" else "", end, e(m["text"])))
-            if m["used"]:
-                b.append('<p class="dim">You chose: %s</p>' % e(m["used"]))
-            elif m["offer"] in can and m is said[-1]:
-                b.append('<div class="offer">%s%s</div>' % ('<div class="dim">This is what will be recorded</div><p>%s</p>' % e(m["note"]) if m["note"] else "",
-                                                            self.button(here + "/offer", can[m["offer"]][0], True, m=m["id"])))
-        if busy:
-            b.append('<p class="dim" role="status">CoFounder is reading the code and thinking. This usually takes under a minute, and you can leave this page.</p>')
-            return self.page("Talk", "/", "".join(b), refresh="%s/talk?at=%d#end" % (here, now().timestamp()))  # a new address each time: with only #end the browser would jump, not load
-        if said and said[-1]["who"] == "you":
-            b.append('<div class="warn">No answer came. Send your message again.</div>')
-        asks = "".join(self.button(here + "/say", x, text=x) for x in ASKS if x not in [m["text"] for m in said])
-        b.append('<div class="asks">%s</div>' % asks if asks else "")
-        again = said[-2]["text"] if len(said) > 1 and said[-1]["who"] == "error" else said[-1]["text"] if said and said[-1]["who"] == "you" else ""
-        b.append(self.form(here + "/say", '<label for="text">Your message</label><textarea id="text" name="text" maxlength="4000" required>%s</textarea><div class="acts"><button class="main">Send</button>'
-                                          '<a class="btn" href="%s">%s</a></div>' % (e(again), "/" if i["status"] == "proposed" else here, "Back to the decision" if i["status"] == "proposed" else "Back to the idea")))
-        return self.page("Talk", "/", "".join(b))
-
     def built_card(self, i):
         n = len(json.loads(i["found"]))
-        return ('<article class="card"><div class="dim">%s · built and ready</div><h1>%s</h1><p>%s</p><div class="acts"><a class="btn main" href="/idea/%d">Look at the change</a>%s</div></article>') % (
-            e(self.names.get(i["project"], i["project"])), e(i["pitch"] or i["title"]),
+        return ('<article class="card">%s<h1>%s</h1><p>%s</p><div class="acts"><a class="btn main" href="/idea/%d">Look at the change</a>%s</div></article>') % (
+            self.water(i, ", built and ready"), e(i["pitch"] or i["title"]),
             "Claude finished it, and the project's checks ran. The reviewer found %d problem%s for you to decide on." % (n, "" if n == 1 else "s") if n else
             "Claude finished it, the project's checks ran and the reviewer found no problems. It is not live until you take it.", i["id"], self.button("/idea/%d/later" % i["id"], "Tomorrow"))
 
@@ -265,7 +321,7 @@ class Pages:
         s, count = self.s, lambda *st: len(self.s.ideas(*st))
         code = engine.build_queue(s)
         nxt = [self.names[x] for x in engine.due(s) if x in self.names]
-        b = ['<article class="card"><h1>%s</h1>' % ("That is everything for today" if done else "Nothing needs you right now")]
+        b = ['<article class="card"><div class="water">%s</div><h1>%s</h1>' % (harbour.strip(4, now().hour), "That is everything for today" if done else "Nothing needs you right now")]
         if done:
             b.append("<p>You made %d decision%s.</p>" % (done, "" if done == 1 else "s"))
         b.append("<h3>What happens next</h3><p>%s</p>" % (
@@ -343,7 +399,9 @@ class Pages:
     def idea(self, i):
         p = self.s.project(i["project"])
         b = ['<div class="dim"><a href="/project/%s">%s</a> · %s · %s</div><h1>%s</h1><p class="dim">#%d %s</p>' % (e(p["slug"]), e(p["name"]), e(i["division"]), e(STATUS[i["status"]]), e(i["pitch"] or i["title"]), i["id"], e(i["title"] if i["pitch"] else "")),
-             self.plain(i), '<div class="acts"><a class="btn" href="/idea/%d/talk">Talk it over</a></div>' % i["id"]]
+             self.plain(i), '<div class="acts talkto"><a class="btn" href="#chat">Talk it over</a></div>']
+        if i["status"] == "proposed":
+            return self.page(i["title"], "/decide", self.card(i), idea=i)
         if i["outcome"]:
             b.append("<p><b>Result:</b> %s</p>" % e(i["outcome"]))
         if i["reason"]:
@@ -374,7 +432,7 @@ class Pages:
         if diff:
             b.append('<h2>Changes</h2><pre class="code" tabindex="0">%s</pre>' % e(diff[:200000]))
         b.append('<details><summary>Technical details</summary><p class="dim">How we will know it worked: %s</p>%s</details>' % (self.moves(i), self.evidence(i)))
-        return self.page(i["title"], "/builds" if i["branch"] else "/ideas", "".join(b))
+        return self.page(i["title"], "/builds" if i["branch"] else "/ideas", "".join(b), idea=i)
 
     def health(self, p):
         s = self.s.snapshot(p["slug"])
@@ -393,8 +451,8 @@ class Pages:
         b = ["<h1>Projects</h1>", self.status()]
         for p in self.s.projects():
             on = "On" if p["enabled"] else "Off"
-            b.append('<div class="row"><div><h3><a href="/project/%s">%s</a></h3><span class="dim">%s · reviewed %s · %d commits in 60 days%s</span></div>%s</div>' % (
-                e(p["slug"]), e(p["name"]), e(self.health(p)), e(day(p["reviewed"])), p["commits"], " · private" if p["private"] else "",
+            b.append('<div class="row">%s<div class="grow"><h3><a href="/project/%s">%s</a></h3><span class="dim">%s · reviewed %s · %d commits in 60 days%s</span></div>%s</div>' % (
+                harbour.icon(self.hue(p["slug"]), bool(p["reviewed"] and p["enabled"])), e(p["slug"]), e(p["name"]), e(self.health(p)), e(day(p["reviewed"])), p["commits"], " · private" if p["private"] else "",
                 self.button("/project/%s/switch" % p["slug"], on)))
         wait = [p for p in self.s.projects() if not p["send_ok"]]
         if wait:
@@ -405,7 +463,7 @@ class Pages:
     def project(self, p):
         slug, s = p["slug"], self.s
         cur, old = s.snapshot(slug), s.snapshot(slug, 7)
-        b = ["<h1>%s</h1>" % e(p["name"]), '<p class="dim">%s · %s · reviewed %s</p>' % (e(p["repo"]), "private" if p["private"] else "public", e(day(p["reviewed"]))),
+        b = ['<div class="water">%s</div>' % harbour.strip(self.hue(slug), now().hour, bool(p["reviewed"])), "<h1>%s</h1>" % e(p["name"]), '<p class="dim">%s · %s · reviewed %s</p>' % (e(p["repo"]), "private" if p["private"] else "public", e(day(p["reviewed"]))),
              '<div class="acts">%s%s%s</div>' % (self.button("/project/%s/switch" % slug, "Turn off" if p["enabled"] else "Turn on"),
                                                 self.button("/project/%s/review" % slug, "Review now") if p["send_ok"] else self.button("/project/%s/send" % slug, "Allow code to go to Antigravity", ok=1),
                                                 self.button("/project/%s/send" % slug, "Stop sending code", ok=0) if p["send_ok"] and p["private"] else "")]
@@ -457,7 +515,7 @@ class Pages:
             if rows or none:
                 b.append("<h2>%s</h2>" % title)
             for i in rows:
-                extra = i["outcome"] or ("live since %s" % day(i["shipped"]) if i["shipped"] else "step: %s" % json.loads(i["build"])["phase"] if i["build"] else "")
+                extra = i["outcome"] or ("live since %s" % day(i["shipped"]) if i["shipped"] else "step: %s" % json.loads(i["build"]).get("phase", "starting") if i["build"] else "")
                 mood = "good" if extra.startswith("better") else "bad" if extra.startswith("worse") else "dim"
                 b.append('<div class="row"><div>%s<span class="%s">%s</span></div></div>' % (self.head(i), mood, e(extra)))
             if not rows and none:
@@ -481,17 +539,17 @@ class Pages:
         return self.page("Report", "/report", "".join(b))
 
     def agents(self):
-        b = ["<h1>Agents</h1><h2>For all agents</h2>", self.form("/tell", '<label for="all">What you told all of them</label><textarea id="all" name="all" maxlength="20000">%s</textarea><div class="acts"><button>Save</button></div>' % e(read(path("notes.md")))),
-             "<h2>For one agent</h2><p>Remarks are added to that agent's instructions from its next run.</p>"]
+        b = ["<h1>Your team</h1><p>They think, draft and build. Nothing is accepted, changed or published without you.</p><div class=\"crew\">"]
         for a, (who, what) in engine.AGENTS.items():
-            key = "model_" + ("retro" if a == "shared" else a)
-            b.append('<div class="box"><h3>%s</h3><div class="dim">%s · %s · %s</div><details><summary>Instructions</summary><pre>%s</pre></details>%s</div>' % (
-                a.capitalize(), e(what), who, e(setting(self.s, key)), e(agy.template(a)),
-                self.form("/agent/%s" % a, '<label for="%s">Your remarks</label><textarea id="%s" name="text" maxlength="8000">%s</textarea><div class="acts"><button>Save remarks</button></div>' % (a, a, e(self.s.remark(a))))))
+            key = "model_" + {"shared": "retro", "desk": "talk"}.get(a, a)
+            b.append('<div class="box" id="%s"><div class="who"><span class="face c%d">%s</span><h3>%s</h3></div><p>%s</p><div class="dim">%s · %s</div><details%s><summary>Your remarks</summary>%s</details><details><summary>Instructions</summary><pre>%s</pre></details></div>' % (
+                a, HUE[a], harbour.glyph(a), TEAM[a], e(what), who, e(setting(self.s, key)), " open" if self.s.remark(a) else "",
+                self.form("/agent/%s" % a, '<label for="r-%s">Added to its instructions from the next run</label><textarea id="r-%s" name="text" maxlength="8000">%s</textarea><div class="acts"><button>Save remarks</button></div>' % (a, a, e(self.s.remark(a)))), e(agy.template(a))))
+        b.append("</div>" + self.tell() + "<h2>What you told all of them</h2>" + self.form("/tell", '<label for="all">Every agent reads this first</label><textarea id="all" name="all" maxlength="20000">%s</textarea><div class="acts"><button>Save</button></div>' % e(read(path("notes.md")))))
         b.append("<details><summary>What every agent is told first</summary><pre>%s</pre></details>" % e(agy.template("common")))
         if read(path("shared.md")):
             b.append("<details><summary>Lessons that hold for all projects</summary><pre>%s</pre></details>" % e(read(path("shared.md"))))
-        return self.page("Agents", "/agents", "".join(b))
+        return self.page("Team", "/agents", "".join(b), wide=True)
 
     def log(self):
         s = self.s
@@ -530,18 +588,19 @@ class Pages:
 
     def get(self, u, q=None):
         q = q or {}
-        if u == "/":
-            self.s.set("news", "")
-            return self.today(int(q["did"]) if re.match(r"^\d{1,9}$", q.get("did", "")) else 0, "told" in q)
+        if u in ("/", "/decide"):
+            if self.s.get("news"):
+                self.s.set("news", "")
+            return self.home() if u == "/" else self.decide_page(int(q["did"]) if re.match(r"^\d{1,9}$", q.get("did", "")) else 0)
+        m = re.match(r"^/chat/(\d{1,9})$", u)
+        if m and (m.group(1) == "0" or self.s.idea(int(m.group(1)))):
+            return self.messages(self.s.idea(int(m.group(1))))
         fixed = {"/ideas": self.ideas, "/more": self.more, "/projects": self.projects, "/builds": self.builds, "/report": self.report, "/agents": self.agents, "/log": self.log, "/settings": self.settings}
         if u in fixed:
             return fixed[u]()
         m = re.match(r"^/idea/(\d{1,9})$", u)
         if m and self.s.idea(int(m.group(1))):
             return self.idea(self.s.idea(int(m.group(1))))
-        m = re.match(r"^/idea/(\d{1,9})/talk$", u)
-        if m and self.s.idea(int(m.group(1))):
-            return self.talk(self.s.idea(int(m.group(1))))
         m = re.match(r"^/project/([a-z0-9-]+)$", u)
         if m and self.s.project(m.group(1)):
             return self.project(self.s.project(m.group(1)))
@@ -550,7 +609,7 @@ class Pages:
     # --- changes. Each returns the page to show next.
     def post(self, u, f):
         s = self.s
-        m = re.match(r"^/idea/(\d{1,9})/(decide|tick|shipped|build|fix|later|undo|say|offer)$", u)
+        m = re.match(r"^/idea/(\d{1,9})/(decide|tick|shipped|build|fix|later|undo|say|offer|warm|read|stop)$", u)
         if m:
             i = s.idea(int(m.group(1)))
             if not i:
@@ -561,11 +620,18 @@ class Pages:
             p = s.project(m.group(1))
             if not p:
                 raise NotFound()
-            return self.change_project(p, m.group(2), f)
+            there = self.change_project(p, m.group(2), f)
+            return "/" if f.get("back") == "home" else there
         m = re.match(r"^/agent/(\w+)$", u)
         if m and m.group(1) in engine.AGENTS:
             s.write("INSERT INTO remarks VALUES(?,?) ON CONFLICT(agent) DO UPDATE SET text=excluded.text", m.group(1), f.get("text", "").strip()[:8000])
             return "/agents"
+        m = re.match(r"^/desk/(say|offer|warm|read|stop)$", u)
+        if m:
+            return self.converse(0, m.group(1), f, "/")
+        if u == "/stop":
+            s.set("stop", "1")
+            return "/"
         if u == "/tell":
             clean = lambda t: t.replace("\r\n", "\n").strip()
             if "all" in f:
@@ -577,7 +643,7 @@ class Pages:
             if f.get("about") and not p:
                 raise Problem("That project is not here any more.")
             self.remember(p, text)
-            return "/?told=1"
+            return "/agents"
         if u == "/settings":
             new = {k: check_setting(k, f[k]) for k in SETTINGS if k in f}
             both = dict({k: setting(s, k) for k in SETTINGS}, **new)
@@ -618,18 +684,9 @@ class Pages:
                 raise Problem("Choose Accept or Reject.")
             if not ok:
                 raise Problem("This idea has moved on: it is now “%s”." % STATUS[s.idea(i["id"])["status"]].lower())
-            return "/?did=%d" % i["id"] if i["status"] == "proposed" else here
-        if what == "say":
-            text = f.get("text", "").replace("\r\n", "\n").strip()[:4000]
-            if not text:
-                raise Problem("Write your message first.")
-            if self.thinking(s.talk(i["id"])):
-                raise Problem("CoFounder is still answering your last message.")
-            s.say(i["id"], "you", text)
-            start("talk", str(i["id"]))
-            return here + "/talk#end"
-        if what == "offer":
-            return self.take_offer(i, f.get("m", ""))
+            return "/decide?did=%d" % i["id"] if i["status"] == "proposed" else here
+        if what in ("say", "offer", "warm", "read", "stop"):
+            return self.converse(i["id"], what, f, here)
         if what == "later":
             return self.put_off(i)
         if what == "undo":
@@ -637,14 +694,14 @@ class Pages:
                 s.update(i["id"], later="")
             elif i["branch"] or i["build"] or i["decided"][:10] != now().date().isoformat() or not s.move(i["id"], ("approved", "rejected"), status="proposed", decided="", reason=i["reason"] if i["status"] == "approved" else ""):
                 raise Problem("This can no longer be undone here. Open the idea to change it.")
-            return "/"
+            return "/decide"
         if what == "tick":
             steps, n = json.loads(i["steps"]), f.get("n", "")
             if i["status"] != "approved" or not n.isdigit() or int(n) >= len(steps):
                 raise Problem("That checklist item is gone.")
             steps[int(n)]["done"] = not steps[int(n)]["done"]
             s.update(i["id"], steps=json.dumps(steps))
-            return "/" if f.get("back") == "today" else here
+            return "/decide" if f.get("back") == "today" else here
         if what == "shipped":
             if i["status"] not in ("approved", "built", "build_failed"):
                 raise Problem("Only an accepted idea can be marked as live.")
@@ -664,22 +721,42 @@ class Pages:
         if not engine.Engine(s).may_build(i):
             raise Problem("Claude has already built today. This one is next in line.")
         start("build", str(i["id"]))
-        return "/builds"
+        return "/" if f.get("back") == "home" else "/builds"
 
     def remember(self, p, text):
         where = github.folder(p, "founder.md") if p else path("notes.md")
         save(where, (read(where).rstrip() + "\n- %s (%s)\n" % (text.replace("\n", "\n  "), day(now().isoformat()))).lstrip())
 
-    def take_offer(self, i, n):
+    def converse(self, key, what, f, here):
+        if what == "offer":
+            return self.take_offer(key, f.get("m", ""), here)
+        if what in ("warm", "read"):
+            live.HUB.warm(key, what == "read")
+        elif what == "stop":
+            live.HUB.stop(key)
+        else:
+            text = (f.get("quick") or f.get("text", "")).replace("\r\n", "\n").strip()[:4000]
+            if not text:
+                raise Problem("Write your message first.")
+            if not live.HUB.say(key, text, self.s):
+                raise Problem("CoFounder is still answering your last message.")
+        return here
+
+    def take_offer(self, key, n, here):
         """The button under the last answer. What it does is read from the saved message, never from the form."""
-        said, can = self.s.talk(i["id"]), engine.offers(i)
-        m = said[-1] if said else None
-        if not m or str(m["id"]) != n or m["used"] or m["offer"] not in can:
-            raise Problem("This button is out of date. Open the conversation again.")
-        do, note = m["offer"], m["note"]
+        said, i = self.s.talk(key), self.s.idea(key) if key else None
+        can, m = engine.offers(i) if i else engine.desk_offers(self.s), said[-1] if said else None
+        if not m or str(m["id"]) != n or m["used"] or m["offer"] not in can or live.HUB.busy(key):
+            raise Problem("This button is out of date. Ask again.")
+        do, _, target = m["offer"].partition(" ")
+        note, there = m["note"], here
+        i = self.s.idea(int(target)) if target.isdigit() else i
         if do == "remember":
-            self.remember(self.s.project(i["project"]), note)
-            there = "/idea/%d/talk#end" % i["id"]
+            self.remember(self.s.project(i["project"]) if i else None, note)
+        elif do == "review":
+            start("review", target)
+        elif do == "build":
+            self.change_idea(i, "build", {})
         elif do == "fix":
             found = json.loads(i["found"]) + ["The founder asks: " + note]
             self.s.update(i["id"], found=json.dumps(found))
@@ -692,8 +769,8 @@ class Pages:
             if do == "accept" and i["status"] in ("proposed", "approved") and i["reason"] and i["reason"] not in note:
                 note = i["reason"] + "\n" + note  # what you wrote earlier still counts
             there = self.change_idea(i, "decide", {"do": do, "note": note})
-        self.s.write("UPDATE talk SET used=? WHERE id=?", can[do][0], m["id"])
-        return there
+        self.s.write("UPDATE talk SET used=? WHERE id=?", can[m["offer"]][0], m["id"])
+        return there if key else "/"
 
     def put_off(self, i, note=None):
         f = {"later": (now().date() + datetime.timedelta(days=1)).isoformat()}
@@ -701,7 +778,7 @@ class Pages:
             f["reason"] = note
         if not self.s.move(i["id"], ("proposed", "built"), **f):
             raise Problem("This idea has moved on.")
-        return "/?did=%d" % i["id"]
+        return "/decide?did=%d" % i["id"]
 
     @property
     def store(self):  # lets Engine.builds_today read through this object
@@ -728,6 +805,13 @@ class Pages:
         return here
 
 
+def mac(s, _last={}):
+    """Why background work waits. Asking macOS takes a moment, so the answer is kept for a few seconds."""
+    if time.time() - _last.get("at", 0) > 4:
+        _last.update(at=time.time(), why=engine.why_wait(s))
+    return "Paused" if s.get("paused") else _last["why"]
+
+
 def start(*args):
     """Runs a job you asked for right away, apart from the dashboard."""
     with open(path("logs", "worker.log"), "a") as log:
@@ -742,7 +826,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         for k, v in dict({"Content-Type": kind, "Content-Length": len(data), "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
                           "Referrer-Policy": "same-origin", "Cross-Origin-Resource-Policy": "same-origin", "Cross-Origin-Opener-Policy": "same-origin",
-                          "Content-Security-Policy": "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}, **headers).items():
+                          "Content-Security-Policy": "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}, **headers).items():
             self.send_header(k, str(v))
         self.end_headers()
         if self.command != "HEAD":
@@ -776,7 +860,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(403, "This page answers only to itself.", "text/plain")
         u = urllib.parse.urlsplit(self.path).path
         if u == "/style.css":
-            return self.answer(200, CSS, "text/css")
+            return self.answer(200, read(os.path.join(APP, "style.css")), "text/css")
+        if u == "/app.js":
+            return self.answer(200, read(os.path.join(APP, "app.js")), "text/javascript; charset=utf-8")
         if u == "/enter" and form is None:
             given = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query)).get("t", "")
             if same(given, read(path("ticket"))):
@@ -787,6 +873,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(401, '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CoFounder</title>'
                                '<link rel="stylesheet" href="/style.css"><main><h1>Open CoFounder from its icon once</h1><p>Open the CoFounder app on your Mac, or run this in Terminal. It signs this browser in and keeps it signed in:</p>'
                                '<pre class="code">cofounder</pre></main></html>')
+        if u == "/live" and form is None:
+            return self.stream()
         s = Store(path("state.db"))
         try:
             pages = Pages(s)
@@ -810,6 +898,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
         finally:
             s.close()
 
+    def stream(self):
+        """Sends what changed, for as long as the page is open."""
+        self.send_response(200)
+        for k, v in (("Content-Type", "text/event-stream"), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("Cross-Origin-Resource-Policy", "same-origin")):
+            self.send_header(k, v)
+        self.end_headers()
+        s, seen, sent, db, drawn, beat = Store(path("state.db")), -1, {}, None, 0, 0
+        try:
+            while True:
+                out, mark = {}, s.one("PRAGMA data_version")["data_version"]
+                if mark != db or time.time() - drawn > 5:  # somebody wrote something, or the Mac's own state may have changed
+                    db, drawn = mark, time.time()
+                    out["parts"] = {k: v for k, v in Pages(s).parts().items() if sent.get(k) != v}
+                    sent.update(out["parts"])
+                turns = {str(k): {"busy": t["busy"], "steps": t["steps"][-40:], "text": t["text"]} for k, t in list(live.HUB.turns.items()) if t["busy"] or "turn%d" % k in sent}
+                out["turns"] = {k: t for k, t in turns.items() if sent.get("turn" + k) != t}
+                sent.update({"turn" + k: json.loads(json.dumps(t)) for k, t in out["turns"].items()})
+                if out.get("parts") or out["turns"]:
+                    self.wfile.write(("data: %s\n\n" % json.dumps(out)).encode())
+                elif time.time() - beat > 15:
+                    self.wfile.write(b": still here\n\n")
+                else:
+                    seen = live.HUB.wait(seen, 0.3)
+                    continue
+                beat = time.time()
+        except (OSError, ValueError):
+            pass  # the page was closed
+        finally:
+            s.close()
+
     def log_message(self, *a):
         pass
 
@@ -820,5 +938,7 @@ def serve():
     token()
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     srv.daemon_threads = True
+    threading.Thread(target=live.HUB.tidy, daemon=True).start()
+    signal.signal(signal.SIGTERM, lambda *a: (live.HUB.close_all(), os._exit(0)))
     print(now().isoformat(), "dashboard on http://127.0.0.1:%d" % PORT, flush=True)
     srv.serve_forever()

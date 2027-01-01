@@ -30,6 +30,9 @@ def locked(fn, quiet=False):
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return None if quiet else sys.exit("CoFounder is already working. Try again when it has finished.")
+        s = Store(path("state.db"))
+        s.set("stop", "")
+        s.close()
         awake = subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())], stdin=subprocess.DEVNULL)
         try:
             fn()
@@ -97,10 +100,6 @@ def main(argv):
         if not e.may_build(i):
             sys.exit("Claude has already built today. This one is next in line.")
         locked(lambda: now_please(e, lambda: e.build(i)))
-    elif cmd == "talk" and args and args[0].isdigit():  # the dashboard starts this when you send a message
-        i = store.idea(int(args[0]))
-        if i:
-            engine.Engine(store, forced=True).answer(i)
     elif cmd == "explain":
         e = engine.Engine(store, forced=True)
         locked(lambda: now_please(e, lambda: [e.do_explain(p) for p in store.projects() if p["send_ok"]]))

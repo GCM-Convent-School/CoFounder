@@ -1,3 +1,4 @@
+import io
 import datetime, unittest
 import base
 from base import idea, project, store, verdict
@@ -64,8 +65,6 @@ class Core(unittest.TestCase):
         self.assertEqual(sense.allowed(project(self.s), {"metrics": {"todo_count": 1, "round_trip_ms": 9, "code_lines": 5}}), ["todo_count", "by_hand"])
 
     def test_agy_answers(self):
-        self.assertEqual(agy.parse_result('agy: hint\n{"status":"SUCCESS"}\n')["status"], "SUCCESS")
-        self.assertIsNone(agy.parse_result("sign in please"))
         self.assertEqual(agy.parse_usage("G\tWeekly Limit Remaining\t100%\tx\nO\tWeekly Limit Remaining\t37%\tx"), 37)
         self.assertIsNone(agy.parse_usage(""))
         self.assertIn("verify", agy.needs_person("Error: Eligibility check failed: not eligible. Verify your account to continue."))
@@ -90,23 +89,28 @@ class Core(unittest.TestCase):
 
             def __init__(self, cmd, **kw):
                 seen.update(cmd=cmd, stdin=kw["stdin"])
+                self.stdout = io.StringIO('agy: hint\n{"event":"result","result":{"status":"SUCCESS","structured_output":{"a":1}}}\n')
 
-            def communicate(self, *a, **k):
-                return '{"status":"SUCCESS","structured_output":{"a":1}}', ""
+            def wait(self, *a):
+                return 0
+            poll = wait
         real = agy.subprocess.Popen, agy.binary
         agy.subprocess.Popen, agy.binary = P, lambda: "agy"
         try:
-            agy.run("x", "m", ".", {})
+            self.assertEqual(agy.run("x", "m", ".", {})[0], {"a": 1})
+            chat = agy.chat_command("m")
         finally:
             agy.subprocess.Popen, agy.binary = real
-        rules = seen["cmd"][seen["cmd"].index("--settings") + 1]
-        for x in ("command(*)", "mcp(*)", "write_file(*)"):
-            self.assertIn(x, rules)
+        for cmd in (seen["cmd"], chat):
+            rules = cmd[cmd.index("--settings") + 1]
+            for x in ("command(*)", "mcp(*)", "write_file(*)"):
+                self.assertIn(x, rules)
+            self.assertIn("--sandbox", cmd)
         self.assertEqual(seen["stdin"], agy.subprocess.DEVNULL)
         c = claude.command("opus")
         self.assertEqual(c[c.index("--tools") + 1], "Read,Edit,Write,Glob,Grep")
         self.assertIn("--strict-mcp-config", c)
-        self.assertFalse([x for x in c + seen["cmd"] if "dangerously" in x or "bypass" in x])
+        self.assertFalse([x for x in c + chat + seen["cmd"] if "dangerously" in x or "bypass" in x])
 
     def test_markdown_is_unwrapped(self):
         for t in ("- a", "```markdown\n- a\n```", '```json\n{"lessons": "- a"}\n```', '{"x": "- a"}'):

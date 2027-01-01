@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 
 from conf import APP, PATH, kill, path
@@ -67,36 +68,73 @@ def weekly_quota():
     return None
 
 
-def parse_result(stdout):
-    """agy may print hints before its JSON line, so take the last line that parses."""
-    for line in reversed(stdout.strip().splitlines()):
-        if line.startswith("{"):
-            try:
-                return json.loads(line)
-            except ValueError:
-                continue
-    return None
+def settings():
+    return json.dumps({"permissions": {"deny": DENY}})
 
 
-def run(text, model, cwd, schema, minutes=15):
-    """Returns (answer, info). The answer always follows the schema."""
+def chat_command(model):
+    """A session that stays open and takes one message per line. Same limits as every other agent."""
+    return [binary(), "-p", "", "--input-format", "stream-json", "--output-format", "stream-json", "--model", model, "--sandbox",
+            "--mode", "accept-edits", "--settings", settings()]
+
+
+def step_text(u, cwd):
+    """One line about a tool the agent starts using, or ''."""
+    if u.get("step_type") != "tool" or u.get("state") != "ACTIVE":
+        return ""
+    info = u.get("tool_info") or {}
+    name, args = info.get("name") or u.get("tool_name") or "", {k.lower(): v for k, v in (info.get("parameters") or {}).items() if isinstance(v, (str, int))}
+    where = str(args.get("path") or args.get("absolutepath") or args.get("directorypath") or args.get("searchpath") or args.get("searchdirectory") or "")
+    where = where.replace(os.path.realpath(cwd), "").replace(cwd, "").strip("/") or "the project"
+    what = str(args.get("query") or args.get("pattern") or "")[:80]
+    if name == "read_file":
+        return "Reading %s%s" % (where, ", lines %s to %s" % (args["startline"], args["endline"]) if "startline" in args and "endline" in args else "")
+    if name == "search_web":
+        return "Searching the web for “%s”" % what
+    if name in ("grep_search", "find_by_name"):
+        return "Searching %s for “%s”" % (where, what)
+    if name == "list_dir":
+        return "Looking through %s" % where
+    return name.replace("_", " ").capitalize()
+
+
+def run(text, model, cwd, schema, minutes=15, on_step=None):
+    """Returns (answer, info). The answer always follows the schema. on_step is told what the agent is doing."""
     cmd = [binary(), "-p", text, "--model", model, "--sandbox", "--mode", "accept-edits",
-           "--settings", json.dumps({"permissions": {"deny": DENY}}),
-           "--output-format", "json", "--print-timeout", "%dm" % minutes, "--json-schema", json.dumps(schema)]
+           "--settings", settings(),
+           "--output-format", "stream-json", "--print-timeout", "%dm" % minutes, "--json-schema", json.dumps(schema)]
     start = time.time()
     # stdin must be closed: agy waits forever on an open pipe.
-    p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    out, res, limit = "", None, minutes * 60 + 60
+    p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                          errors="replace", start_new_session=True)
+    timer = threading.Timer(limit, kill, [p])
+    timer.start()
     try:
-        out, err = p.communicate(timeout=minutes * 60 + 60)
-    except subprocess.TimeoutExpired:
-        kill(p)
+        for line in p.stdout:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                out = (out + line)[-4000:]
+                continue
+            if not isinstance(d, dict):
+                continue
+            if d.get("event") == "result":
+                res = d.get("result")
+            elif on_step and step_text(d.get("step_update") or {}, cwd):
+                on_step(step_text(d["step_update"], cwd))
+        p.wait()
+    finally:
+        timer.cancel()
+        if p.poll() is None:
+            kill(p)
+        p.stdout.close()
+    if res is None and time.time() - start >= limit:
         raise AgyError("timed out after %d minutes" % minutes)
-    res = parse_result(out)
     if res is None:
-        if needs_person(out + err):
-            raise SignIn(needs_person(out + err))
-        raise AgyError("no result (exit %s): %s" % (p.returncode, (err or out)[-400:].strip()))
+        if needs_person(out):
+            raise SignIn(needs_person(out))
+        raise AgyError("no result (exit %s): %s" % (p.returncode, out[-400:].strip()))
     info = {"tokens": (res.get("usage") or {}).get("total_tokens", 0), "secs": round(time.time() - start)}
     answer = res.get("structured_output")
     if res.get("status") != "SUCCESS" or not answer:

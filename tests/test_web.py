@@ -21,7 +21,7 @@ class Web(unittest.TestCase):
 
     def setUp(self):
         self.s = web.Store(web.path("state.db"))
-        for t in ("projects", "ideas", "runs", "kv", "reviews", "reports", "remarks", "talk"):
+        for t in ("projects", "ideas", "runs", "kv", "reviews", "reports", "remarks", "talk", "jobs"):
             self.s.write("DELETE FROM " + t)
         self.p = project(self.s)
         self.i = self.s.add_idea("demo", "x", idea("<script>alert(1)</script>"))
@@ -45,10 +45,10 @@ class Web(unittest.TestCase):
 
     def test_every_page_opens_and_escapes(self):
         self.s.add_snapshot("demo", {"todo_count": 3, "checks_failing": 0}, {"checks": {"t": "passes"}})
-        for u in ("/", "/ideas", "/more", "/?did=%d" % self.i, "/projects", "/project/demo", "/idea/%d" % self.i, "/builds", "/report", "/agents", "/log", "/settings"):
+        for u in ("/", "/ideas", "/decide", "/app.js", "/more", "/decide?did=%d" % self.i, "/projects", "/project/demo", "/idea/%d" % self.i, "/builds", "/report", "/agents", "/log", "/settings"):
             st, body, r = self.req("GET", u)
             self.assertEqual(st, 200, u)
-            self.assertNotIn("<script", body)
+            self.assertNotIn("<script>", body)
             self.assertIn("default-src 'none'", r.headers["Content-Security-Policy"])
             # "no-referrer" makes browsers send "Origin: null" with our own forms, and every button would be refused
             self.assertEqual(r.headers["Referrer-Policy"], "same-origin")
@@ -88,10 +88,10 @@ class Web(unittest.TestCase):
 
     def test_today_goes_one_idea_at_a_time_with_undo(self):
         j = self.s.add_idea("demo", "x", idea("Second matter")); self.s.update(j, status="proposed", score=1, pitch="Parents find it faster")
-        body = self.req("GET", "/")[1]
+        body = self.req("GET", "/decide")[1]
         self.assertIn("1 of 2", body); self.assertNotIn("Parents find it faster", body)
         st, _, r = self.req("POST", "/idea/%d/decide" % self.i, {"do": "no1", "note": "really"})
-        self.assertEqual((st, r.headers["Location"], self.s.idea(self.i)["reason"]), (303, "/?did=%d" % self.i, "Too big for what it gives: really"))
+        self.assertEqual((st, r.headers["Location"], self.s.idea(self.i)["reason"]), (303, "/decide?did=%d" % self.i, "Too big for what it gives: really"))
         body = self.req("GET", r.headers["Location"])[1]
         self.assertIn("2 of 2", body); self.assertIn("Parents find it faster", body); self.assertIn("Undo", body)
         self.req("POST", "/idea/%d/undo" % self.i, {})
@@ -99,9 +99,9 @@ class Web(unittest.TestCase):
         self.req("POST", "/idea/%d/decide" % self.i, {"do": "later", "note": "ask Ravi"})
         i = self.s.idea(self.i)
         self.assertEqual((i["status"], i["reason"]), ("proposed", "ask Ravi")); self.assertGreater(i["later"], i["created"][:10])
-        self.assertIn("1 of 1", self.req("GET", "/")[1])
+        self.assertIn("1 of 1", self.req("GET", "/decide")[1])
         self.req("POST", "/idea/%d/decide" % j, {"do": "accept", "note": ""})
-        self.assertIn("That is everything for today", self.req("GET", "/")[1])
+        self.assertIn("That is everything for today", self.req("GET", "/decide")[1])
         self.assertEqual(self.req("POST", "/idea/%d/decide" % self.i, {"do": "no9", "note": "x"})[0], 400)
 
     def test_today_names_the_build_that_really_comes_first(self):
@@ -112,32 +112,66 @@ class Web(unittest.TestCase):
         self.assertIn("after 1 other.", body); self.assertIn("Claude builds “Older decision”", body); self.assertIn("1 more after it", body)
 
     def test_talking_leads_to_a_decision_only_when_you_press(self):
-        i, real, started = self.i, web.start, []
+        i, hub, asked = self.i, web.live.HUB, []
+        real, hub.say = hub.say, lambda key, text, s: asked.append((key, text)) or True
+        try:
+            self.assertEqual(self.req("POST", "/idea/%d/say" % i, {"text": " "})[0], 400)
+            self.req("POST", "/idea/%d/say" % i, {"text": "Why?"}); self.req("POST", "/desk/say", {"text": "", "quick": "What first?"})
+            self.assertEqual(asked, [(i, "Why?"), (0, "What first?")])
+        finally:
+            hub.say = real
+        self.s.update(i, reason="Phones first")
+        self.s.say(i, "you", "Why <b>now</b>?")
+        m = self.s.say(i, "cofounder", "Because.", "accept", "Keep it <small>", ["Reading <x>.py"])
+        for u in ("/idea/%d" % i, "/decide", "/chat/%d" % i):
+            body = self.req("GET", u)[1]
+            self.assertIn("Why &lt;b&gt;now", body); self.assertIn("Keep it &lt;small&gt;", body); self.assertIn("Reading &lt;x&gt;.py", body); self.assertIn("Yes, build it this way", body)
+        self.assertEqual(self.s.idea(i)["status"], "proposed")
+        self.assertEqual(self.req("POST", "/idea/%d/offer" % i, {"m": "999"})[0], 400)
+        self.assertEqual(self.req("POST", "/idea/%d/offer" % i, {"m": m, "note": "do something else"})[0], 303)
+        self.assertEqual((self.s.idea(i)["status"], self.s.idea(i)["reason"]), ("approved", "Phones first\nKeep it <small>"))
+        self.assertEqual(self.req("POST", "/idea/%d/offer" % i, {"m": m})[0], 400)  # once only
+        m = self.s.say(i, "cofounder", "ok", "remember", "No new pages")
+        self.req("POST", "/idea/%d/offer" % i, {"m": m})
+        self.assertIn("No new pages", web.read(web.github.folder(self.p, "founder.md")))
+
+    def test_the_desk_can_decide_and_start_work(self):
+        started, real = [], web.start
         web.start = lambda *a: started.append(a)
         try:
-            self.assertEqual(self.req("GET", "/idea/%d/talk" % i)[0], 200)
-            self.assertEqual(self.req("POST", "/idea/%d/say" % i, {"text": " "})[0], 400)
-            self.assertEqual(self.req("POST", "/idea/%d/say" % i, {"text": "Why <b>now</b>?"})[0], 303)
-            self.assertEqual(started, [("talk", str(i))])
-            body = self.req("GET", "/idea/%d/talk" % i)[1]
-            self.assertRegex(body, r'http-equiv="refresh" content="3;url=/idea/%d/talk\?at=\d+#end"' % i); self.assertIn("Why &lt;b&gt;now", body); self.assertNotIn("<textarea", body)
-            self.assertEqual(self.req("POST", "/idea/%d/say" % i, {"text": "again"})[0], 400)
-            self.s.update(i, reason="Phones first")
-            m = self.s.say(i, "cofounder", "Because.", "accept", "Keep it <small>")
-            body = self.req("GET", "/idea/%d/talk" % i)[1]
-            self.assertNotIn('http-equiv="refresh"', body); self.assertIn("Keep it &lt;small&gt;", body); self.assertIn("Yes, build it this way", body)
-            self.assertEqual(self.s.idea(i)["status"], "proposed")
-            self.assertEqual(self.req("POST", "/idea/%d/offer" % i, {"m": "999"})[0], 400)
-            self.assertEqual(self.req("POST", "/idea/%d/offer" % i, {"m": m, "note": "do something else"})[0], 303)
-            self.assertEqual((self.s.idea(i)["status"], self.s.idea(i)["reason"]), ("approved", "Phones first\nKeep it <small>"))
-            self.assertEqual(self.req("POST", "/idea/%d/offer" % i, {"m": m})[0], 400)  # once only
-            m = self.s.say(i, "cofounder", "ok", "remember", "No new pages")
-            self.req("POST", "/idea/%d/offer" % i, {"m": m})
-            self.assertIn("No new pages", web.read(web.github.folder(self.p, "founder.md")))
-            self.s.say(i, "you", "hello"); self.s.write("UPDATE talk SET at='2020-01-01T00:00:00' WHERE text='hello'")
-            self.assertIn("No answer came", self.req("GET", "/idea/%d/talk" % i)[1])
+            press = lambda what, note="": self.req("POST", "/desk/offer", {"m": self.s.say(0, "cofounder", "ok", what, note)})[0]
+            self.assertEqual(press("accept %d" % self.i, "Small"), 303)
+            self.assertEqual((self.s.idea(self.i)["status"], self.s.idea(self.i)["reason"]), ("approved", "Small"))
+            self.assertEqual((press("build %d" % self.i), press("review demo"), press("review nowhere"), press("accept 999", "x")), (303, 303, 400, 400))
+            self.assertEqual(started, [("build", str(self.i)), ("review", "demo")])
         finally:
             web.start = real
+
+    def test_live_sends_changes_as_they_happen_and_only_to_you(self):
+        self.assertEqual(self.req("GET", "/live", Cookie="a=b")[0], 401)
+        self.assertEqual(self.req("GET", "/live", Sec_Fetch_Site="cross-site", Sec_Fetch_Mode="cors")[0], 403)
+        c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+        c.request("GET", "/live", headers={"Host": H, "Cookie": "cofounder=" + web.pass_()})
+        r = c.getresponse()
+        nxt = lambda: self.event(r)
+        self.assertIn("now", nxt()["parts"])
+        job = web.engine.Job(self.s, "scan", "demo")
+        job.step("Reading <b>a.py")
+        seen = ""
+        while "Reading &lt;b&gt;a.py" not in seen:
+            seen = nxt().get("parts", {}).get("now", "")
+        web.live.HUB.turns[self.i] = {"busy": True, "steps": ["x"], "text": "He"}
+        web.live.HUB.changed()
+        self.assertEqual(nxt()["turns"][str(self.i)]["text"], "He")
+        web.live.HUB.turns.clear()
+        job.end(True)
+        c.close()
+
+    def event(self, r):
+        while True:
+            line = r.readline()
+            if line.startswith(b"data: "):
+                return json.loads(line[6:])
 
     def test_undo_cannot_reach_old_or_built_work(self):
         for f in (dict(status="built", branch="b"), dict(status="approved", branch="", decided="2020-01-01"), dict(status="approved", build="{}", decided=web.now().isoformat())):

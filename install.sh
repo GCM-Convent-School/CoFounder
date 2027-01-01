@@ -34,7 +34,7 @@ fi
 
 mkdir -p "$DATA/logs" "$DATA/app/prompts" "$(dirname "$BIN")" "$AGENTS"
 chmod 700 "$DATA"
-cp app/*.py "$DATA/app/"
+cp app/*.py app/app.js app/style.css "$DATA/app/"
 cp app/prompts/*.md "$DATA/app/prompts/"
 printf '#!/bin/sh\nexec /usr/bin/python3 "%s/app/cofounder.py" "$@"\n' "$DATA" > "$BIN"
 chmod +x "$BIN"

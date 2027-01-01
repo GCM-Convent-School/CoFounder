@@ -1,5 +1,6 @@
 """What CoFounder remembers. One small SQLite file, readable only by you."""
 import json
+import os
 import re
 import sqlite3
 
@@ -31,7 +32,10 @@ CREATE TABLE IF NOT EXISTS reports(
   url TEXT DEFAULT '', error TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS remarks(agent TEXT PRIMARY KEY, text TEXT);
 CREATE TABLE IF NOT EXISTS talk(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, idea INTEGER, at TEXT, who TEXT, text TEXT, offer TEXT DEFAULT '', note TEXT DEFAULT '', used TEXT DEFAULT '');
+  id INTEGER PRIMARY KEY AUTOINCREMENT, idea INTEGER, at TEXT, who TEXT, text TEXT, offer TEXT DEFAULT '', note TEXT DEFAULT '', used TEXT DEFAULT '', steps TEXT DEFAULT '[]');
+CREATE TABLE IF NOT EXISTS jobs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, pid INTEGER, agent TEXT, project TEXT, idea INTEGER DEFAULT 0, division TEXT DEFAULT '',
+  model TEXT DEFAULT '', steps TEXT DEFAULT '[]', ended TEXT DEFAULT '', ok INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
 """
 # new -> proposed | parked | killed; proposed -> approved | rejected | expired;
@@ -54,11 +58,11 @@ class Store:
         self.db = sqlite3.connect(path, timeout=20)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
-        have = [c["name"] for c in self.rows("PRAGMA table_info(ideas)")]
-        for name, default in (("found", "[]"), ("pitch", ""), ("cost", ""), ("later", ""), ("gain", ""), ("plan", ""), ("doubt", "")):
-            if name not in have:
+        have = [t + "." + c["name"] for t in ("ideas", "talk") for c in self.rows("PRAGMA table_info(%s)" % t)]
+        for table, name, default in [("talk", "steps", "[]")] + [("ideas",) + x for x in (("found", "[]"), ("pitch", ""), ("cost", ""), ("later", ""), ("gain", ""), ("plan", ""), ("doubt", ""))]:
+            if table + "." + name not in have:
                 try:
-                    self.write("ALTER TABLE ideas ADD COLUMN %s TEXT DEFAULT '%s'" % (name, default))
+                    self.write("ALTER TABLE %s ADD COLUMN %s TEXT DEFAULT '%s'" % (table, name, default))
                 except sqlite3.OperationalError:
                     pass  # another process added it a moment ago
 
@@ -142,12 +146,23 @@ class Store:
                           d["evidence"], d["proposal"], d.get("source", ""), d["metric"], d["expected"],
                           json.dumps([{"text": str(s), "done": False} for s in d.get("steps") or []]))
 
+    # --- what every agent is doing right now
+    def working(self):
+        out = []
+        for j in self.rows("SELECT * FROM jobs WHERE ended='' ORDER BY id"):
+            try:
+                os.kill(j["pid"], 0)
+                out.append(dict(j, steps=json.loads(j["steps"])))
+            except OSError:  # its process is gone, so it is not working any more
+                self.write("UPDATE jobs SET ended=? WHERE id=?", now().isoformat(), j["id"])
+        return out
+
     # --- the conversation about an idea. who: you, cofounder, or error
     def talk(self, i):
         return self.rows("SELECT * FROM talk WHERE idea=? ORDER BY id", i)
 
-    def say(self, i, who, text, offer="", note=""):
-        return self.write("INSERT INTO talk(idea,at,who,text,offer,note) VALUES(?,?,?,?,?,?)", i, now().isoformat(), who, text, offer, note)
+    def say(self, i, who, text, offer="", note="", steps=()):
+        return self.write("INSERT INTO talk(idea,at,who,text,offer,note,steps) VALUES(?,?,?,?,?,?,?)", i, now().isoformat(), who, text, offer, note, json.dumps(list(steps)))
 
     def update(self, i, **f):
         self.write("UPDATE ideas SET %s WHERE id=?" % ",".join(k + "=?" for k in f), *(list(f.values()) + [i]))
@@ -185,3 +200,18 @@ class Store:
             yes, no = r["y"] or 0, r["n"] or 0
             scored.append((-days * (0.5 + (yes + 1) / (yes + no + 2)), pos, d))
         return [d for _, _, d in sorted(scored)[:n]]
+
+
+class Job:
+    """One agent at work, for the people watching. The log in `runs` is written separately when it is over."""
+    def __init__(self, store, agent, project="", idea=0, division="", model=""):
+        self.store, self.steps = store, []
+        store.write("DELETE FROM jobs WHERE at<?", ago(days=7))
+        self.id = store.write("INSERT INTO jobs(at,pid,agent,project,idea,division,model) VALUES(?,?,?,?,?,?,?)", now().isoformat(), os.getpid(), agent, project, idea, division, model)
+
+    def step(self, text):
+        self.steps = (self.steps + [text])[-60:]
+        self.store.write("UPDATE jobs SET steps=? WHERE id=?", json.dumps(self.steps, ensure_ascii=False), self.id)
+
+    def end(self, ok):
+        self.store.write("UPDATE jobs SET ended=?,ok=? WHERE id=?", now().isoformat(), int(ok), self.id)

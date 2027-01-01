@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 
 from conf import PATH, kill
@@ -26,7 +27,7 @@ def command(model):
         raise SignIn("Claude Code is not installed.")
     return [exe, "-p", "--restricted", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--tools", TOOLS,
             "--permission-mode", "acceptEdits", "--permission-prompts", "none", "--disable-slash-commands",
-            "--no-session-persistence", "--model", model, "--output-format", "json"]
+            "--no-session-persistence", "--model", model, "--output-format", "stream-json", "--verbose"]
 
 
 def signed_in():
@@ -46,19 +47,50 @@ def environment():
     return dict({k: os.environ[k] for k in keep if k in os.environ}, PATH=PATH)
 
 
-def run(text, model, cwd, minutes=25):
-    start = time.time()
+def step_text(d, cwd):
+    """What Claude starts doing, in one line each."""
+    words = {"Read": "Reading", "Edit": "Changing", "Write": "Writing", "Glob": "Looking for", "Grep": "Searching for"}
+    for c in (d.get("message") or {}).get("content") or [] if d.get("type") == "assistant" else []:
+        if isinstance(c, dict) and c.get("type") == "tool_use":
+            a = c.get("input") or {}
+            what = str(a.get("file_path") or a.get("pattern") or "")
+            yield "%s %s" % (words.get(c.get("name"), c.get("name")), what.replace(os.path.realpath(cwd), "").replace(cwd, "").lstrip("/")[:120])
+
+
+def run(text, model, cwd, minutes=25, on_step=None):
+    start, res, out = time.time(), None, ""
     p = subprocess.Popen(command(model), cwd=cwd, env=environment(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+                         stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+    timer = threading.Timer(minutes * 60, kill, [p])
+    timer.start()
     try:
-        out, err = p.communicate(text, timeout=minutes * 60)
-    except subprocess.TimeoutExpired:
-        kill(p)
-        raise ClaudeError("timed out after %d minutes" % minutes)
-    try:
-        res = json.loads(out.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        raise ClaudeError("no result (exit %s): %s" % (p.returncode, (err or out)[-400:].strip()))
+        try:
+            p.stdin.write(text)
+            p.stdin.close()
+        except BrokenPipeError:
+            pass  # it stopped at once; its output says why
+        for line in p.stdout:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                out = (out + line)[-4000:]
+                continue
+            if not isinstance(d, dict):
+                continue
+            if d.get("type") == "result":
+                res = d
+            for told in step_text(d, cwd) if on_step else ():
+                on_step(told)
+        p.wait()
+    finally:
+        timer.cancel()
+        if p.poll() is None:
+            kill(p)
+        p.stdout.close()
+    if res is None:
+        if time.time() - start >= minutes * 60:
+            raise ClaudeError("timed out after %d minutes" % minutes)
+        raise ClaudeError("no result (exit %s): %s" % (p.returncode, out[-400:].strip()))
     if res.get("is_error"):
         why = str(res.get("result", ""))[:400]
         if re.search(r"(?i)authenticat|login|log in|sign in", why):
