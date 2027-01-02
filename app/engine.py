@@ -22,6 +22,7 @@ from store import ACCEPTED, Job, Store
 
 TEXT = {"type": "string"}
 SCORE = {"type": "integer", "minimum": 1, "maximum": 5}
+PHASES = {"prepare": "getting ready", "write": "making the change", "check": "testing it", "review": "a second look", "commit": "finishing"}
 STEPS = ("update", "measure", "learn", "understand", "scan", "challenge", "explain")
 
 # agent: (engine, what it does). The Agents page lists these; each has a prompt file of the same name.
@@ -376,9 +377,9 @@ class Engine:
                 st.close()
 
     # --- what every agent is told
-    def job(self, agent, **values):
+    def job(self, agent, remarks="", **values):
         text = "# Your job\n" + agy.prompt(agent, **values)
-        remark = self.store.remark(agent)
+        remark = self.store.remark(remarks or agent)
         return text + ("\n\n# The founder's remarks for you\n" + remark if remark else "")
 
     def view(self, p, tree=None, name="view"):
@@ -518,14 +519,29 @@ class Engine:
         ideas = [i for i in self.store.ideas("proposed", "approved", project=p["slug"]) if not i["gain"]]
         if not ideas:
             return
+        self.reword(p, ideas)
+
+    def plainly(self, agent, p, parts, schema, limits):
+        """An answer in the founder's words. Sent back once when it is too long or too technical."""
+        empty = path("empty")  # nothing to read there: these agents only rewrite
+        os.makedirs(empty, exist_ok=True)
+        ans = self.ask(agent, p, parts, schema, empty, minutes=5)
+        bad = wordy(ans, limits)
+        if bad:
+            try:
+                new = self.ask(agent, p, parts + ["# Your last answer\n" + json.dumps(ans, ensure_ascii=False), "Give the whole answer again with these put right, and change nothing else:\n" + "\n".join("- " + x for x in bad[:20])], schema, empty, minutes=5)
+                ans = new if len(wordy(new, limits)) <= len(bad) else ans
+            except (agy.AgyError, claude.ClaudeError):
+                pass  # a long answer is better than none
+        return ans
+
+    def reword(self, p, ideas):
         self.need_agy()
         listing = [{k: i[k] for k in ("id", "kind", "title", "problem", "evidence", "proposal", "sharper", "critic", "expected")} for i in ideas]
         words = obj(id={"type": "integer"}, pitch=TEXT, gain=TEXT, today=TEXT, plan=TEXT, doubt=TEXT)
-        empty = path("empty")  # nothing to read there: this agent only rewrites
-        os.makedirs(empty, exist_ok=True)
         try:
-            ans = self.ask("explain", p, ["The product is %s. About it: %s" % (p["name"], p["about"] or "unknown"), self.job("explain"),
-                                          "# Ideas\n" + json.dumps(listing, ensure_ascii=False, indent=1)], obj(ideas={"type": "array", "items": words}), empty, minutes=5)
+            ans = self.plainly("explain", p, ["The product is %s. About it: %s" % (p["name"], p["about"] or "unknown"), self.job("explain"),
+                                          "# Ideas\n" + json.dumps(listing, ensure_ascii=False, indent=1)], obj(ideas={"type": "array", "items": words}), {"pitch": 9, "today": 28, "gain": 14, "plan": 14, "doubt": 14})
             ids = {i["id"] for i in ideas}
             for x in ans["ideas"]:
                 if x["id"] in ids and x["gain"].strip():
@@ -535,17 +551,62 @@ class Engine:
         except Exception as e:
             self.trouble("explain", e, p["slug"])
 
+    def tell(self, i):
+        """A finished build in the founder's words. The page falls back on the reviewer's own words, so a failure here costs nothing."""
+        p, found = self.store.project(i["project"]), json.loads(i["found"])
+        if i["status"] not in ("built", "build_failed") or not p["send_ok"]:
+            return
+        one = obj(n={"type": "integer"}, title=TEXT, when=TEXT, level={"type": "string", "enum": ["fix", "rare", "small"]})
+        about = {k: i[k] for k in ("status", "title", "pitch", "cost", "gain", "build_note")}
+        try:
+            self.need_agy()
+            ans = self.plainly("explain", p, ["The product is %s. About it: %s" % (p["name"], p["about"] or "unknown"), self.job("tell", remarks="explain"),
+                                              "# The change\n" + json.dumps(about, ensure_ascii=False, indent=1), "# Problems the reviewer found\n" + ("\n".join("%d. %s" % (n, x) for n, x in enumerate(found, 1)) or "None.")],
+                               obj(done=TEXT, **{"try": {"type": "array", "items": TEXT}, "problems": {"type": "array", "items": one}}), {"done": 16, "try": 14, "title": 7, "when": 24})
+            # Kept under the reviewer's exact words: when the list changes, no problem can get another one's text.
+            told = {"note": i["build_note"], "done": ans["done"].strip(), "try": ans["try"][:3],
+                    "problems": {found[x["n"] - 1]: {k: x[k].strip() for k in ("title", "when", "level")} for x in ans["problems"] if 0 < x["n"] <= len(found)}}
+            self.store.update(i["id"], told=json.dumps(told))
+        except Pause:
+            raise
+        except Exception as e:
+            self.trouble("explain", e, p["slug"])
+
+    def explain_all(self, again=False):
+        """Plain words for everything still open. again: also for what already has them."""
+        for p in self.store.projects():
+            ideas = [i for i in self.store.ideas("proposed", "approved", "built", "build_failed", project=p["slug"]) if again or not i["gain"]]
+            if p["send_ok"] and ideas:
+                self.reword(p, ideas)
+        for i in self.store.ideas("built", "build_failed"):
+            if not done_before(i) and (again or not i["told"]):
+                self.tell(i)
+
+    def tell_builds(self):
+        """Builds that finished while Antigravity was used up get their plain words later. One try an hour."""
+        if self.store.get("told_at") > ago(hours=1):
+            return
+        for i in self.store.ideas("built", "build_failed"):
+            if json.loads(i["told"] or "{}").get("note") != i["build_note"] and not done_before(i):
+                self.store.set("told_at", now().isoformat())
+                self.checkpoint()
+                self.tell(i)
+
     # --- what the conversations are told. Nothing here acts: every action waits for a button the founder presses.
     def talk_text(self, i, can, first):
         """The next message for the session about one idea. Only a fresh session is told everything."""
         said, last = self.store.talk(i["id"]), lambda m: safe.scrub(m["text"])
         standing = {"status": i["status"], "notes_recorded_so_far": i["reason"]}
+        if i["status"] == "approved" and i["build"]:
+            standing["sent_to_the_builder_and_not_finished_yet"] = [x for x in json.loads(i["build"]).get("fails", [])]
         buttons = agy.prompt("button", offers="\n".join("- %s: %s" % (k, v[1]) for k, v in can.items()))
         if not first:
             return "Where the idea stands now: %s\n\n%s\n\nThe founder says:\n%s" % (json.dumps(standing, ensure_ascii=False), buttons, last(said[-1]))
         p = self.store.project(i["project"])
         about = {k: i[k] for k in ("id", "kind", "title", "pitch", "gain", "cost", "plan", "doubt", "problem", "evidence", "proposal", "sharper", "critic", "expected", "impact", "confidence", "effort", "outcome") if i[k]}
         about.update(standing, steps=json.loads(i["steps"]), reviewer_found=json.loads(i["found"]))
+        if i["build_note"]:
+            about["builder_last_said"] = i["build_note"]  # newer than the reviewer's list: what it fixed must not be called open
         parts = self.context(p) + ["# The idea\n" + json.dumps(about, ensure_ascii=False, indent=1)]
         diff = read(github.folder(p, "diffs", "idea-%d.diff" % i["id"])) if i["branch"] else ""
         if diff:
@@ -582,7 +643,7 @@ class Engine:
             if step in done:
                 continue
             self.checkpoint()
-            self.say("Reviewing %s: %s" % (p["name"], step))
+            self.say("Reviewing %s, step %d of %d" % (p["name"], STEPS.index(step) + 1, len(STEPS)))
             try:
                 getattr(self, "do_" + step)(p, r)
             except Pause:
@@ -681,7 +742,7 @@ class Engine:
                 self.checkpoint()
                 if (self.store.idea(i["id"]) or {}).get("status") != "approved":
                     return self.drop_build(p, tree, copy)  # you changed your mind while it was being built
-                self.say("Building #%d %s: %s" % (i["id"], i["title"], s["phase"]))
+                self.say("Building #%d %s: %s" % (i["id"], i["pitch"] or i["title"], PHASES[s["phase"]]))
                 getattr(self, "build_" + s["phase"])(p, i, s, tree, copy, branch)
                 self.store.update(i["id"], build=json.dumps(s))
         except Spent as e:
@@ -717,6 +778,13 @@ class Engine:
         elif not s["ok"]:
             sh(["git", "branch", "-D", branch], github.folder(p, "repo"))
         self.store.set("news", "1")
+        try:
+            done = self.store.idea(i["id"])
+            if not done_before(done):
+                self.say("Writing up #%d in plain words" % i["id"])
+                self.tell(done)
+        except Pause:
+            pass  # the build is finished either way, and tell_builds tries again
         self.notify("#%d %s" % (i["id"], "looks already done. Check it and confirm" if s["note"].startswith("ALREADY DONE") else "could not be built" if not s["ok"] and not s.get("was") else "is built. The reviewer found %d problem%s for you to decide on" % (len(found), "" if len(found) == 1 else "s") if found else "is built and ready for you to review"))
 
     def drop_build(self, p, tree, copy):
@@ -829,10 +897,10 @@ class Engine:
         diff = self.safe_diff(p, tree, s)
         ans = self.ask("review", p, [agy.prompt("common", name=p["name"], about=p["about"]), "# The founder's rules for this project\n" + read(github.folder(p, "founder.md"), "None."),
                                      "# Idea\n" + idea_text(p, i),
-                                     "# Already known, the founder decided to leave these. Do not list them again\n" + "\n".join("- " + x for x in s["left"]) if s.get("left") else "", "# Diff\n" + diff[:150000], self.job("review")],
-                       obj(approve={"type": "boolean"}, problems={"type": "array", "items": TEXT}), copy, "", model=model)
+                                     "# Already known. Do not list these again\n" + "\n".join("%d. %s" % x for x in enumerate(s["left"], 1)) if s.get("left") else "", "# Diff\n" + diff[:150000], self.job("review")],
+                       obj(approve={"type": "boolean"}, problems={"type": "array", "items": TEXT}, gone={"type": "array", "items": {"type": "integer"}}), copy, "", model=model)
         # The builder does not act on these by itself. The founder ticks the ones worth fixing.
-        s["found"] = s.get("left", []) + ([] if ans["approve"] else ans["problems"] or ["The reviewer did not approve and gave no reason."])
+        s["found"] = [x for n, x in enumerate(s.get("left", []), 1) if n not in ans.get("gone", [])] + ([] if ans["approve"] else ans["problems"] or ["The reviewer did not approve and gave no reason."])
         s["phase"] = "commit"
 
     def safe_diff(self, p, tree, s):
@@ -966,6 +1034,8 @@ class Engine:
             self.checkpoint()
             self.housekeeping()
             self.report()
+            if self.ready("agy"):
+                self.tell_builds()
             for _ in range(12):
                 self.checkpoint()
                 if not self.ready("agy"):
@@ -984,6 +1054,34 @@ class Engine:
             if isinstance(e, Spent) and e.until and str(e).startswith("Antigravity"):  # nothing to try before then
                 self.store.set("blocked_until:agy", e.until)
             print(now().isoformat(), "stopped:", e, flush=True)
+
+
+def done_before(i):
+    return i["status"] == "build_failed" and i["build_note"].startswith("ALREADY DONE")
+
+
+JARGON = re.compile(r"\b(API|sync(ed|ing)?|cach(e|ed|ing)|quer(y|ies)|endpoints?|outbox|fuzzy|metadata|backend|timeouts?|deploy(s|ed|ment)?|render(s|ed|ing)?|database|SQL|JSON|HTTP)\b|\w+\.(go|js|mjs|ts|tsx|py|css|html|sql)\b|\w+\(\)", re.I)
+
+
+def wordy(ans, limits):
+    """What is too long or too technical in an answer written for the founder."""
+    out = []
+
+    def look(name, v):
+        if isinstance(v, dict):
+            for k, x in v.items():
+                look(k, x)
+        elif isinstance(v, list):
+            for x in v:
+                look(name, x)
+        elif name in limits and isinstance(v, str):
+            n, odd = len(v.split()), JARGON.search(v)
+            if n > limits[name]:
+                out.append('"%s" has %d words, the most is %d: %s' % (name, n, limits[name], v))
+            if odd:
+                out.append('"%s" uses "%s", say it in everyday words: %s' % (name, odd.group(), v))
+    look("", ans)
+    return out
 
 
 def age(i):

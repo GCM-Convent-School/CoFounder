@@ -58,6 +58,19 @@ def now():
     return datetime.datetime.now().replace(microsecond=0)
 
 
+def plain_steps(steps):
+    """What an agent did, for someone who does not read code: no file names, and the same thing in a row only once."""
+    out = []
+    for x in steps:
+        x = x if x.startswith("Searching the web") else next((v for k, v in (("Reading", "Reading the app"), ("Looking", "Looking through the app"), ("Searching", "Looking through the app"),
+                                                                              ("Changing", "Making the change"), ("Writing", "Making the change"), ("Creating", "Making the change")) if x.startswith(k)), "Working on it")
+        if out and out[-1][0] == x:
+            out[-1][1] += 1
+        else:
+            out.append([x, 1])
+    return [x if n == 1 else "%s, %d places" % (x, n) for x, n in out]
+
+
 def moment(text):
     """'2 Jan, 14:12' and 'Jan 2 at 5:10pm', as the engines write them -> ISO time, or ''."""
     t, here = text.strip(), now()

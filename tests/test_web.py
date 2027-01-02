@@ -199,7 +199,7 @@ class Web(unittest.TestCase):
         m = self.s.say(i, "cofounder", "Because.", "accept", "Keep it <small>", ["Reading <x>.py"])
         for u in ("/idea/%d" % i, "/decide", "/chat/%d" % i):
             body = self.req("GET", u)[1]
-            self.assertIn("Why &lt;b&gt;now", body); self.assertIn("Keep it &lt;small&gt;", body); self.assertIn("Reading &lt;x&gt;.py", body); self.assertIn("Yes, build it this way", body)
+            self.assertIn("Why &lt;b&gt;now", body); self.assertIn("Keep it &lt;small&gt;", body); self.assertIn("Reading the app", body); self.assertNotIn("&gt;.py", body); self.assertIn("Yes, build it this way", body)
         self.assertEqual(self.s.idea(i)["status"], "proposed")
         self.assertEqual(self.req("POST", "/idea/%d/offer" % i, {"m": "999"})[0], 400)
         self.assertEqual(self.req("POST", "/idea/%d/offer" % i, {"m": m, "note": "do something else"})[0], 303)
@@ -232,7 +232,7 @@ class Web(unittest.TestCase):
         job = web.engine.Job(self.s, "scan", "demo")
         job.step("Reading <b>a.py")
         seen = ""
-        while "Reading &lt;b&gt;a.py" not in seen:
+        while "<li>Reading the app</li>" not in seen:
             seen = nxt().get("parts", {}).get("now", "")
         web.live.HUB.turns[self.i] = {"busy": True, "steps": ["x"], "text": "He"}
         web.live.HUB.changed()
@@ -278,6 +278,18 @@ class Web(unittest.TestCase):
         self.assertIn("&lt;b&gt;one", body); self.assertIn('name="f0"', body)
         self.assertEqual(self.req("POST", "/idea/%d/fix" % self.i, {})[0], 400)
         self.assertEqual(self.s.idea(self.i)["status"], "built")
+
+    def test_the_founder_sees_no_code(self):
+        bug = "Marks get lost. (frappe.go:12 ignores f(x) errors)"
+        self.s.update(self.i, status="built", branch="cofounder/idea-1", found=json.dumps([bug, "Slow (a.js:1)"]), build_note="Changed `main.go`", cost="Marks stay stuck", gain="Marks arrive",
+                      told=json.dumps({"note": "x", "problems": {bug: {"title": "Marks can vanish", "when": "You save twice.", "level": "fix"}}}))
+        body = self.req("GET", "/idea/%d" % self.i)[1]
+        seen, dev = body.split("For your developer", 1)
+        for word in ("frappe.go", "a.js", "main.go", "git ", "cofounder/idea-1"):
+            self.assertNotIn(word, seen); self.assertIn(word, dev)
+        self.assertIn("Marks can vanish", seen); self.assertIn('name="f0" value="1" checked', seen); self.assertIn('name="f1" value="1">', seen)
+        self.assertEqual(web.short("Slow (a.js:1)"), "Slow")
+        self.assertEqual(web.plain_steps(["Reading a.go", "Reading b.go", "Searching the web for “x”"]), ["Reading the app, 2 places", "Searching the web for “x”"])
 
     def test_people_ideas_become_checklists(self):
         i = self.s.add_idea("demo", "x", idea("Call teachers", kind="people", steps=["Call", "Write"]))

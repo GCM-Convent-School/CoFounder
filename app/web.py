@@ -20,7 +20,7 @@ import github
 import harbour
 import live
 import sense
-from conf import AGY_MODELS, APP, BUILDERS, CLAUDE_MODELS, DAYS, PORT, SETTINGS, check_setting, is_claude, now, path, read, save, setting
+from conf import AGY_MODELS, APP, BUILDERS, CLAUDE_MODELS, DAYS, PORT, SETTINGS, check_setting, is_claude, now, path, plain_steps, read, save, setting
 from store import Store
 
 e = lambda s: H.escape(str(s))  # everything shown may have come from a model or the web
@@ -37,7 +37,9 @@ MORE = (("/ideas", "All ideas", "Every idea so far and what became of it"), ("/r
 REASONS = ("Not important enough now", "Too big for what it gives", "We already have this", "I don't believe the evidence", "Not how we want to do it")
 
 
-ASKS = ("Explain it more simply", "What could go wrong?", "Is there a smaller version?", "Should we do this now?")
+ASKS = ("Explain it more simply", "What could go wrong?", "Should we do this now?")
+BUILT_ASKS = ("Explain it more simply", "What should I fix first?", "Is it safe to put live?")
+LEVELS = {"fix": "Fix this first", "rare": "Rare", "small": "Small"}
 DESK_ASKS = ("What should I do first today?", "What is the quickest win?", "Which project needs me most?")
 
 
@@ -45,8 +47,12 @@ def other(who):
     return BUILDERS[1 - BUILDERS.index(who)]
 
 
-def done_before(i):
-    return i["status"] == "build_failed" and i["build_note"].startswith("ALREADY DONE")
+done_before = engine.done_before
+
+
+def short(text):
+    """A reviewer's finding without the technical cause, which it puts in brackets at the end."""
+    return re.sub(r"\s*\([^()]*(\([^()]*\)[^()]*)*\)\.?\s*$", "", text) or text
 
 
 _reading = threading.Lock()
@@ -188,7 +194,7 @@ class Pages:
             idea = self.s.idea(j["idea"]) if j["idea"] else None
             b.append('<div class="box now"><div class="top"><div class="who"><span class="face c%d">%s</span><b>%s <span>on %s</span></b></div><span class="dim" data-since="%d"></span></div><p>%s</p><ol class="steps">%s</ol></div>' % (
                 HUE.get(j["agent"], 0), harbour.glyph(j["agent"] if j["agent"] in TEAM else "scan"), e(TEAM.get(j["agent"], j["agent"])), e(self.names.get(j["project"], "all projects")), datetime.datetime.fromisoformat(j["at"]).timestamp(),
-                e((idea["pitch"] or idea["title"]) if idea else (engine.AGENTS[j["agent"]][1] + (": " + j["division"].replace("-", " ") if j["division"] else ""))), "".join("<li>%s</li>" % e(x) for x in j["steps"][-5:])))
+                e((idea["pitch"] or idea["title"]) if idea else (engine.AGENTS[j["agent"]][1] + (": " + j["division"].replace("-", " ") if j["division"] else ""))), "".join("<li>%s</li>" % e(x) for x in plain_steps(j["steps"])[-3:])))
         if doing:
             stop = '<p class="dim">Stopping after this step.</p>' if self.s.get("stop") else self.button("/stop", "Stop after this step")
             return "".join(b) + ('<p class="dim">%s</p>' % e(self.s.get("doing")) if self.s.get("doing") else "") + stop
@@ -227,7 +233,7 @@ class Pages:
     def where(self, i, n):
         """Where an accepted idea stands: being built, pressed and waiting, or its place in the queue."""
         if self.building(i):
-            return "building: " + json.loads(i["build"] or "{}").get("phase", "starting")
+            return "being built: " + engine.PHASES.get(json.loads(i["build"] or "{}").get("phase", ""), "starting")
         held = engine.stuck(self.s, i)
         if held:
             return "%s at %s" % ("continues" if self.s.get("resume:%d" % i["id"]) else "can continue", engine.clock(held[1]))
@@ -312,8 +318,8 @@ class Pages:
         said, can = self.s.talk(key), engine.offers(i) if i else engine.desk_offers(self.s)
         b = []
         for m in said[-60:]:
-            steps = json.loads(m["steps"])
-            looked = '<details><summary>%d step%s</summary><ol class="steps">%s</ol></details>' % (len(steps), "" if len(steps) == 1 else "s", "".join("<li>%s</li>" % e(x) for x in steps)) if steps else ""
+            steps = plain_steps(json.loads(m["steps"]))
+            looked = '<details><summary>What it checked</summary><ol class="steps">%s</ol></details>' % ("".join("<li>%s</li>" % e(x) for x in steps)) if steps else ""
             if m["who"] == "error":
                 b.append('<div class="warn">%s</div>' % e(m["text"]))
                 continue
@@ -322,7 +328,7 @@ class Pages:
                 b.append('<p class="dim">You chose: %s</p>' % e(m["used"]))
             elif m["offer"] in can and m is said[-1]:
                 b.append('<div class="offer">%s%s</div>' % ('<div class="dim">This is what will be recorded</div><p>%s</p>' % e(m["note"]) if m["note"] else "", self.button(here + "/offer", can[m["offer"]][0], True, m=m["id"])))
-        asks = [x for x in (ASKS if i else DESK_ASKS) if x not in [m["text"] for m in said[-12:]]]
+        asks = [x for x in (BUILT_ASKS if i and i["status"] == "built" else ASKS if i else DESK_ASKS) if x not in [m["text"] for m in said[-12:]]]
         tail = '<div id="asks">%s</div>' % "".join('<button form="ask" name="quick" value="%s" data-ask="%s" formnovalidate>%s</button>' % (e(x), e(x), e(x)) for x in asks) if asks and not live.HUB.busy(key) else ""
         agent = "talk" if i else "desk"
         held = engine.spent(self.s, setting(self.s, "model_" + agent))
@@ -371,7 +377,8 @@ class Pages:
         size = lambda n, words: words[0] if n <= 2 else words[1] if n == 3 else words[2]
         out = [size(i["impact"], ("Small gain", "Useful gain", "Big gain")), size(i["effort"], ("small job", "a day or two", "big job")).capitalize(),
                size(i["confidence"], ("Weak evidence", "Fair evidence", "Strong evidence"))] if i["impact"] else []
-        out.append(engine.builder(self.s, i) + " builds it" if i["kind"] == "code" else "You or your team do it")
+        if i["kind"] != "code":
+            out.append("You or your team do it")
         return '<ul class="facts">%s</ul>' % "".join("<li>%s</li>" % x for x in out)
 
     def flash(self, did):
@@ -421,29 +428,55 @@ class Pages:
     def card(self, i):
         yes = "Yes, build it" if i["kind"] == "code" else "Yes, we will do this"
         why = "".join('<button name="do" value="no%d" formnovalidate>%s</button>' % (n, e(x)) for n, x in enumerate(REASONS))
-        ask = ('<label for="note">Your remark (optional)</label><textarea id="note" name="note" maxlength="4000" placeholder="%s">%s</textarea>'
-               '<div class="acts"><button class="main" name="do" value="accept">%s</button>%s<button name="do" value="later">Tomorrow</button></div>'
+        ask = ('<div class="acts"><button class="main" name="do" value="accept">%s</button>%s<button name="do" value="later">Tomorrow</button></div>'
+               '<details%s><summary>Add a remark</summary><label for="note">%s</label><textarea id="note" name="note" maxlength="4000">%s</textarea></details>'
                '<details><summary>No, because…</summary><div class="why">%s</div></details>') % (
-                   "What to change, what to watch out for" if i["kind"] == "code" else "Who does it, by when", e(i["reason"]), yes, '<button name="do" value="now">Yes, and complete it now</button>' if i["kind"] == "code" else "", why)
-        return '<article class="card">%s<h1>%s</h1>%s%s<div class="acts talkto"><a class="btn" href="#chat">Talk it over first</a></div>%s<details><summary>Technical details</summary><p class="dim">#%d %s</p>%s%s</details></article>' % (
-            self.water(i), e(i["pitch"] or i["title"]), self.plain(i), self.facts(i),
-            self.form("/idea/%d/decide" % i["id"], ask),
-            i["id"], e(i["title"]), '<p class="dim">How we will know it worked: %s</p>' % self.moves(i), self.evidence(i))
+                   yes, '<button name="do" value="now">Yes, and do it now</button>' if i["kind"] == "code" else "", " open" if i["reason"] else "",
+                   "What to change, what to watch out for" if i["kind"] == "code" else "Who does it, by when", e(i["reason"]), why)
+        return '<article class="card">%s<h1>%s</h1>%s%s<div class="acts talkto"><a class="btn" href="#chat">Talk it over first</a></div>%s%s</article>' % (
+            self.water(i), e(i["pitch"] or i["title"]), self.plain(i), self.facts(i), self.form("/idea/%d/decide" % i["id"], ask), self.technical(i))
+
+    def technical(self, i, more=""):
+        """Everything an engineer would ask for, out of the way."""
+        return '<details><summary>For your developer</summary><p class="dim">#%d %s</p>%s<p class="dim">How we will know it worked: %s</p>%s</details>' % (
+            i["id"], e(i["title"]), more, self.moves(i), self.evidence(i))
 
     def water(self, i, more=""):
         return '<div class="water">%s<b>%s%s</b></div>' % (harbour.strip(self.hue(i["project"]), now().hour), e(self.names.get(i["project"], i["project"])), more)
 
     def plain(self, i):
-        """The idea in the founder's words: what they get comes first."""
-        rows = [("What you get", i["gain"]), ("Today", i["cost"] or i["problem"]), ("What we would do", i["plan"]), ("The catch", i["doubt"])]
-        return '<dl class="plain">%s</dl>' % "".join("<dt>%s</dt><dd>%s</dd>" % (k, e(v)) for k, v in rows if v)
+        """The idea in the founder's words: the moment it goes wrong, the same moment put right, and the catch while it is still a choice."""
+        done = i["status"] in ("built", "shipped", "measured")
+        rows = [("was", "The problem", i["cost"] or i["problem"]), ("fine", "With this change" if done else "If we fix it", i["gain"] or i["proposal"])]
+        return '<div class="story">%s</div>%s' % ("".join('<div class="%s"><b>%s</b><p>%s</p></div>' % (c, k, e(v)) for c, k, v in rows if v),
+                                                  "" if done else "".join('<p class="catch"><b>%s</b> %s</p>' % (k, e(v)) for k, v in (("What we would do:", i["plan"]), ("The catch:", i["doubt"])) if v))
+
+    def told(self, i):
+        return json.loads(i["told"] or "{}")
+
+    def problems(self, i):
+        """[(number, title, when, level)], what matters most first."""
+        plain, out = self.told(i).get("problems", {}), []
+        for n, x in enumerate(json.loads(i["found"])):
+            w = plain.get(x, {})
+            out.append((n, w.get("title") or short(x), w.get("when", ""), w.get("level", "")))
+        return sorted(out, key=lambda x: list(LEVELS).index(x[3]) if x[3] in LEVELS else 0)
+
+    def verdict(self, i):
+        """One line that says where a finished build stands."""
+        left = self.problems(i)
+        first, n = sum(x[3] == "fix" for x in left), len(left)
+        proven = "This project has no checks that run here, so try it yourself first." if "Checks that passed: none" in i["build_note"] else "Some of the project's checks could not prove it." if "Not proven, because" in i["build_note"] else "The project's own checks passed."
+        if not n:
+            return "Ready when you are", "The reviewer found no problems. " + proven
+        if first or any(not x[3] for x in left):
+            k = first or n
+            return "Almost there", "%d thing%s to fix first%s. %s" % (k, "" if k == 1 else "s", ", %d can wait" % (n - k) if n > k else "", proven)
+        return "Good to go", "%d small or rare problem%s left. You can fix %s now or leave %s. %s" % ((n,) + (("", "it", "it") if n == 1 else ("s", "them", "them")) + (proven,))
 
     def built_card(self, i):
-        n = len(json.loads(i["found"]))
-        return ('<article class="card">%s<h1>%s</h1><p>%s</p><div class="acts"><a class="btn main" href="/idea/%d">Look at the change</a>%s</div></article>') % (
-            self.water(i, ", built and ready"), e(i["pitch"] or i["title"]),
-            "It is finished, and the project's checks ran. The reviewer found %d problem%s for you to decide on." % (n, "" if n == 1 else "s") if n else
-            "It is finished, the project's checks ran and the reviewer found no problems. It is not live until you take it.", i["id"], self.button("/idea/%d/later" % i["id"], "Tomorrow"))
+        return ('<article class="card">%s<h1>%s</h1><div class="verdict"><h2>%s</h2><p>%s</p></div><div class="acts"><a class="btn main" href="/idea/%d">Check it</a>%s</div></article>') % (
+            self.water(i, ", finished"), e(i["pitch"] or i["title"]), *self.verdict(i), i["id"], self.button("/idea/%d/later" % i["id"], "Tomorrow"))
 
     def all_done(self, done):
         s, count = self.s, lambda *st: len(self.s.ideas(*st))
@@ -480,8 +513,7 @@ class Pages:
         return self.page("More", "/more", "<h1>More</h1>%s%s" % (self.status(), "".join('<div class="row"><div><h3><a href="%s">%s</a></h3><span class="dim">%s</span></div></div>' % m for m in MORE)))
 
     def head(self, i):
-        bits = [self.names.get(i["project"], i["project"]), "code" if i["kind"] == "code" else "needs people", "score %g" % i["score"]]
-        return '<div class="dim">%s</div><h3><a href="/idea/%d">#%d %s</a></h3>' % (e(" · ".join(bits)), i["id"], i["id"], e(i["pitch"] or i["title"]))
+        return '<div class="dim">%s</div><h3><a href="/idea/%d">%s</a></h3>' % (e(self.names.get(i["project"], i["project"]) + ("" if i["kind"] == "code" else " · needs people")), i["id"], e(i["pitch"] or i["title"]))
 
     def moves(self, i):
         p = self.s.project(i["project"])
@@ -523,51 +555,79 @@ class Pages:
         old = [i for i in reversed(s.rows("SELECT * FROM ideas WHERE status IN ('rejected','expired','killed','parked') ORDER BY id"))][:60]
         if old:
             b.append("<h2>Earlier</h2><details><summary>Rejected, expired and killed (%d)</summary>%s</details>" % (
-                len(old), "".join('<div class="row"><div>%s<span class="dim">%s%s</span></div></div>' % (self.head(i), STATUS[i["status"]], ": " + e(i["reason"] or i["critic"])[:300] if i["reason"] or i["critic"] else "") for i in old)))
+                len(old), "".join('<div class="row"><div>%s<span class="dim">%s%s</span></div></div>' % (self.head(i), STATUS[i["status"]], ": " + e(i["reason"])[:300] if i["reason"] else "") for i in old)))
         return self.page("Ideas", "/ideas", "".join(b))
 
     def idea(self, i):
-        p = self.s.project(i["project"])
-        b = ['<div class="dim"><a href="/project/%s">%s</a> · %s · %s</div><h1>%s</h1><p class="dim">#%d %s</p>' % (e(p["slug"]), e(p["name"]), e(i["division"]), e(STATUS[i["status"]]), e(i["pitch"] or i["title"]), i["id"], e(i["title"] if i["pitch"] else "")),
-             self.plain(i), self.stall(i), '<div class="acts talkto"><a class="btn" href="#chat">Talk it over</a></div>']
-        if i["status"] == "proposed":
-            return self.page(i["title"], "/decide", self.card(i), idea=i)
+        p, st, code = self.s.project(i["project"]), i["status"], i["kind"] == "code"
+        name = i["pitch"] or i["title"]
+        if st == "proposed":
+            return self.page(name, "/decide", self.card(i), idea=i)
+        b = ['<article class="card">%s<h1>%s</h1>' % (self.water(i, ", " + {"built": "ready for you to check", "build_failed": "not built"}.get(st, STATUS[st][0].lower() + STATUS[st][1:])), e(name)), self.plain(i), self.stall(i)]
         if i["outcome"]:
-            b.append("<p><b>Result:</b> %s</p>" % e(i["outcome"]))
-        if i["reason"]:
-            b.append("<p><b>Your notes:</b> %s</p>" % e(i["reason"]))
-        st = i["status"]
-        if st in ("proposed", "rejected", "expired", "parked", "killed"):
-            b.append(self.decide(i, "Accept" if st == "proposed" else "Accept after all"))
-        if st == "approved" and i["kind"] == "people":
-            b.append("<h2>Checklist</h2>" + self.checklist(i))
-        if st in ("approved", "build_failed") and i["kind"] == "code":
-            b.append(self.decide(i, "Save notes" if st == "approved" else "Try again with these notes"))
-        if st != "proposed" and self.complete(i) and not done_before(i):
-            b.append('<div class="acts">%s</div>' % self.complete(i, True))
-        if st in ("approved", "built", "build_failed") and i["kind"] == "code":
-            who = engine.builder(self.s, i)
-            b.append('<div class="row"><div>%s %s</div>%s</div>' % (who, "builds this" if st == "approved" else "makes any further change", self.button("/idea/%d/builder" % i["id"], "Switch to " + other(who), to=other(who))))
-        if done_before(i):
-            b.append('<h2>This looks already done</h2><p>The builder changed nothing. Check where it says it found this, then confirm, or try again with a note above.</p><div class="acts">%s</div>' % self.button("/idea/%d/shipped" % i["id"], "Yes, it is done", True))
-        if i["build_note"]:
-            b.append("<h2>Build</h2><pre>%s</pre>" % e(i["build_note"]))
-        found = json.loads(i["found"])
-        if st == "built" and found:
-            b.append('<h2>The reviewer found %d problem%s</h2><p>Nothing here is fixed unless you tick it.</p>' % (len(found), "" if len(found) == 1 else "s"))
-            b.append(self.form("/idea/%d/fix" % i["id"], "".join('<label class="pick"><input type="checkbox" name="f%d" value="1"><span>%s</span></label>' % (n, e(x)) for n, x in enumerate(found))
-                               + '<div class="acts"><button class="main">Fix the ticked ones</button></div>'))
+            b.append('<div class="verdict"><h2>Result</h2><p>%s</p></div>' % e(i["outcome"]))
         if st == "built":
-            repo, br = github.folder(p, "repo"), i["branch"]
-            b.append('<p>Nothing was pushed, merged or deployed. To take it, run this in your own copy of %s:</p><pre class="code">git fetch %s %s:%s\ngit diff %s...%s</pre>' % (
-                e(p["name"]), e(repo), e(br), e(br), e(p["branch"]), e(br)))
-            b.append('<div class="acts">%s</div><p class="dim">Shipping is noticed by itself once the change reaches %s.</p>' % (self.button("/idea/%d/shipped" % i["id"], "It is live, start measuring", True), e(p["branch"])))
-            b.append(self.form("/idea/%d/decide" % i["id"], '<label for="n">Reason for rejecting this build</label><textarea id="n" name="note" maxlength="4000" required></textarea><div class="acts"><button name="do" value="reject">Reject</button></div>'))
+            b.append(self.built(i, p))
+        elif done_before(i):
+            b.append('<div class="verdict"><h2>This looks already done</h2><p>The builder found it in the project and changed nothing.</p></div><div class="acts">%s</div><details><summary>Where it found it</summary><pre>%s</pre></details>' % (
+                self.button("/idea/%d/shipped" % i["id"], "Yes, it is done", True), e(i["build_note"])))
+        elif st == "build_failed":
+            b.append('<div class="verdict"><h2>It did not work out</h2><p>%s</p></div>' % e(self.told(i).get("done") or "The builder could not finish this. Your project was not changed."))
+        elif st == "approved" and code:
+            ahead = [x["id"] for x in engine.build_queue(self.s)]
+            if not engine.stuck(self.s, i):
+                where = self.where(i, ahead.index(i["id"]) if i["id"] in ahead else 0)
+                again = json.loads(i["build"] or "{}").get("was")
+                b.append('<div class="verdict"><h2>%s</h2><p>%s</p></div>' % ("Sent back for a fix" if again else "On its way", e(("It was built, and you asked for a change. " if again else "") + where[0].upper() + where[1:] + ".")))
+        elif st == "approved":
+            b.append("<h2>Your steps</h2>" + self.checklist(i))
+        if st != "built" and self.complete(i) and not done_before(i):
+            b.append('<div class="acts">%s</div>' % self.complete(i, True))
+        if st in ("approved", "build_failed") and code:
+            b.append("<details><summary>%s</summary>%s</details>" % ("Change the plan, or drop it" if st == "approved" else "Try again with a note, or drop it", self.decide(i, "Save notes" if st == "approved" else "Try again with these notes")))
+        elif st in ("rejected", "expired", "parked", "killed"):
+            b.append("<details><summary>Accept it after all</summary>%s</details>" % self.decide(i, "Accept after all"))
+        b.append('<div class="acts talkto"><a class="btn" href="#chat">Talk it over</a></div>')
+        more = ""
+        if st in ("approved", "built", "build_failed") and code:
+            who = engine.builder(self.s, i)
+            more += '<div class="row"><div>%s %s</div>%s</div>' % (who, "builds this" if st == "approved" else "makes any further change", self.button("/idea/%d/builder" % i["id"], "Switch to " + other(who), to=other(who)))
+        if i["reason"]:
+            more += "<h3>Your notes</h3><pre>%s</pre>" % e(i["reason"])
+        if i["found"] != "[]":
+            more += "<h3>The reviewer's exact words</h3><ul>%s</ul>" % "".join("<li>%s</li>" % e(x) for x in json.loads(i["found"]))
+        if st == "built":
+            more += '<h3>The message to send</h3><pre id="handover">%s</pre>' % e(self.handover(i, p))
+        if i["build_note"] and not done_before(i):
+            more += "<h3>The builder's notes</h3><pre>%s</pre>" % e(i["build_note"])
         diff = read(github.folder(p, "diffs", "idea-%d.diff" % i["id"])) if i["branch"] else ""
         if diff:
-            b.append('<h2>Changes</h2><pre class="code" tabindex="0">%s</pre>' % e(diff[:200000]))
-        b.append('<details><summary>Technical details</summary><p class="dim">How we will know it worked: %s</p>%s</details>' % (self.moves(i), self.evidence(i)))
-        return self.page(i["title"], "/builds" if i["branch"] else "/ideas", "".join(b), idea=i)
+            more += '<h3>Every changed line</h3><pre class="code" tabindex="0">%s</pre>' % e(diff[:200000])
+        b.append(self.technical(i, more) + "</article>")
+        return self.page(name, "/builds" if i["branch"] else "/ideas", "".join(b), idea=i)
+
+    def handover(self, i, p):
+        """All a developer, or Claude Code, needs to publish a build. The founder only passes it on."""
+        repo, br = github.folder(p, "repo"), i["branch"]
+        return ("Please publish a finished change in %s.\n\nWhat it does: %s.\n\nIt is on this Mac and not published. In your own copy of %s:\n1. Get it: git fetch %s %s:%s\n2. Look at it: git diff %s...%s\n"
+                "3. If it is good, merge %s into %s, run the tests, and publish the way you always do.\nTell me before you publish if anything looks wrong.") % (p["name"], i["pitch"] or i["title"], p["name"], repo, br, br, p["branch"], br, br, p["branch"])
+
+    def built(self, i, p):
+        """A finished build: where it stands, what is left to fix, and how to take it. One thing to press."""
+        here, left = "/idea/%d/" % i["id"], self.problems(i)
+        told = self.told(i)
+        b = ['<div class="verdict"><h2>%s</h2><p>%s</p></div>' % self.verdict(i)]
+        if left:
+            b.append(self.form(here + "fix", '<fieldset><legend>Tick what should be fixed%s</legend>%s</fieldset><div class="acts"><button class="main">Fix the ticked ones now</button></div>' % (
+                ". I ticked what I would fix first" if any(x[3] == "fix" for x in left) else "", "".join(
+                    '<label class="pick"><input type="checkbox" name="f%d" value="1"%s><span><b>%s</b>%s%s</span></label>' % (
+                        n, " checked" if level == "fix" else "", e(title), ' <i class="tag %s">%s</i>' % (level, LEVELS[level]) if level in LEVELS else "", "<span>%s</span>" % e(when) if when else "") for n, title, when, level in left))))
+        if told.get("try") and told.get("note") == i["build_note"]:
+            b.append("<details><summary>How to see it working once it is live</summary><ol>%s</ol></details>" % "".join("<li>%s</li>" % e(x) for x in told["try"]))
+        b.append('<details%s><summary>Put it live</summary><p>Nothing is live yet. CoFounder never publishes for you.</p><ol><li><b>Copy the message.</b> It says what to do, word for word.</li><li><b>Paste it</b> into Claude Code on this Mac, opened in your own copy of %s. The change is only on this Mac.</li><li><b>Press “It is live”</b> once it is out. CoFounder then checks if it helped.</li></ol><div class="acts"><button type="button" class="%s" data-copy="handover">Copy the message</button>%s</div></details>' % (
+            "" if left else " open", e(p["name"]), "" if left else "main", self.button(here + "shipped", "It is live")))
+        b.append("<details><summary>Drop it</summary>%s</details>" % self.form(here + "decide", '<label for="n">Why? CoFounder learns from this</label><textarea id="n" name="note" maxlength="4000" required></textarea><div class="acts"><button name="do" value="reject">Drop this build</button></div>'))
+        return "".join(b)
 
     def health(self, p):
         s = self.s.snapshot(p["slug"])
@@ -614,7 +674,7 @@ class Pages:
             b.append("</table>")
             ch = cur["detail"].get("checks")
             if isinstance(ch, dict) and ch:
-                b.append("<details><summary>Its own checks</summary>%s</details>" % "".join("<p><b>%s</b></p><pre>%s</pre>" % (e(k), e(v)) for k, v in ch.items()))
+                b.append("<details><summary>For your developer: its own checks</summary>%s</details>" % "".join("<p><b>%s</b></p><pre>%s</pre>" % (e(k), e(v)) for k, v in ch.items()))
             if cur["detail"].get("sensor_errors"):
                 b.append('<div class="warn">Could not be measured: %s</div>' % e("; ".join(cur["detail"]["sensor_errors"])))
         else:
@@ -632,12 +692,12 @@ class Pages:
                  '<label for="r">Every agent reads these before working on %s</label><textarea id="r" name="rules" rows="8" maxlength="20000">%s</textarea>'
                  '<label for="s">Public address, if it has one (it is timed at each review)</label><input id="s" type="text" name="site" value="%s" placeholder="https://" maxlength="200">'
                  '<div class="acts"><button class="main">Save</button></div>' % (e(p["name"]), e(read(github.folder(p, "founder.md"))), e(p["site"]))))
-        for title, f in (("What CoFounder knows about it", "brain.md"), ("Lessons from your decisions", "lessons.md")):
+        for title, f in (("For your developer: what CoFounder knows about it", "brain.md"), ("Lessons from your decisions", "lessons.md")):
             if read(github.folder(p, f)):
                 b.append("<details><summary>%s</summary><pre>%s</pre></details>" % (title, e(read(github.folder(p, f)))))
         held = json.loads(p["withheld"] or "[]")
         if held:
-            b.append("<details><summary>Files kept from every model (%d)</summary><pre>%s</pre></details>" % (len(held), e("\n".join(held))))
+            b.append("<details><summary>For your developer: files no model may see (%d)</summary><pre>%s</pre></details>" % (len(held), e("\n".join(held))))
         return self.page(p["name"], "/projects", "".join(b))
 
     def builds(self):
@@ -931,7 +991,9 @@ class Pages:
                 raise Problem("Tick at least one problem to fix.")
             if not engine.Engine(s).fix(i, chosen):
                 raise Problem("This idea has moved on.")
-            return "/builds"
+            engine.rush(s, i["id"])
+            start("rush")
+            return here
         if i["status"] != "approved" or i["kind"] != "code":
             raise Problem("Only an accepted code idea can be built.")
         engine.rush(s, i["id"])
@@ -1127,7 +1189,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     db, drawn = mark, time.time()
                     out["parts"] = {k: v for k, v in Pages(s).parts().items() if sent.get(k) != v}
                     sent.update(out["parts"])
-                turns = {str(k): {"busy": t["busy"], "steps": t["steps"][-40:], "text": t["text"]} for k, t in list(live.HUB.turns.items()) if t["busy"] or "turn%d" % k in sent}
+                turns = {str(k): {"busy": t["busy"], "steps": plain_steps(t["steps"])[-5:], "text": t["text"]} for k, t in list(live.HUB.turns.items()) if t["busy"] or "turn%d" % k in sent}
                 out["turns"] = {k: t for k, t in turns.items() if sent.get("turn" + k) != t}
                 sent.update({"turn" + k: json.loads(json.dumps(t)) for k, t in out["turns"].items()})
                 if out.get("parts") or out["turns"]:

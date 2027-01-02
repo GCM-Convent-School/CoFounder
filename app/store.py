@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS ideas(
   impact INTEGER DEFAULT 0, confidence INTEGER DEFAULT 0, effort INTEGER DEFAULT 0, score REAL DEFAULT 0,
   critic TEXT DEFAULT '', sharper TEXT DEFAULT '', status TEXT DEFAULT 'new', reason TEXT DEFAULT '',
   decided TEXT DEFAULT '', branch TEXT DEFAULT '', build_note TEXT DEFAULT '',
-  shipped TEXT DEFAULT '', baseline REAL, outcome TEXT DEFAULT '', steps TEXT DEFAULT '[]', build TEXT DEFAULT '', found TEXT DEFAULT '[]', pitch TEXT DEFAULT '', cost TEXT DEFAULT '', later TEXT DEFAULT '', gain TEXT DEFAULT '', plan TEXT DEFAULT '', doubt TEXT DEFAULT '');
+  shipped TEXT DEFAULT '', baseline REAL, outcome TEXT DEFAULT '', steps TEXT DEFAULT '[]', build TEXT DEFAULT '', found TEXT DEFAULT '[]', pitch TEXT DEFAULT '', cost TEXT DEFAULT '', later TEXT DEFAULT '', gain TEXT DEFAULT '', plan TEXT DEFAULT '', doubt TEXT DEFAULT '', told TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS snapshots(project TEXT, day TEXT, taken TEXT, metrics TEXT, detail TEXT, PRIMARY KEY(project, day));
 CREATE TABLE IF NOT EXISTS runs(
   id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, engine TEXT DEFAULT 'code', project TEXT DEFAULT '', job TEXT, division TEXT DEFAULT '',
@@ -59,7 +59,7 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
         have = [t + "." + c["name"] for t in ("ideas", "talk") for c in self.rows("PRAGMA table_info(%s)" % t)]
-        for table, name, default in [("talk", "steps", "[]")] + [("ideas",) + x for x in (("found", "[]"), ("pitch", ""), ("cost", ""), ("later", ""), ("gain", ""), ("plan", ""), ("doubt", ""))]:
+        for table, name, default in [("talk", "steps", "[]")] + [("ideas",) + x for x in (("found", "[]"), ("pitch", ""), ("cost", ""), ("later", ""), ("gain", ""), ("plan", ""), ("doubt", ""), ("told", ""))]:
             if table + "." + name not in have:
                 try:
                     self.write("ALTER TABLE %s ADD COLUMN %s TEXT DEFAULT '%s'" % (table, name, default))

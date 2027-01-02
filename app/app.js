@@ -37,7 +37,7 @@
       live.append(bubble);
     }
     const ol = $(".steps", live);
-    while (ol.children.length < t.steps.length) ol.append(el("li", "", t.steps[ol.children.length]));
+    ol.replaceChildren(...t.steps.map((x) => el("li", "", x)));
     $(".text", live).textContent = t.text;
     $(".pulse", live).textContent = t.text ? "Writing" : t.steps.length ? "Working" : "Thinking";
     if (stick) toEnd();
@@ -108,6 +108,8 @@
     try { await show(await fetch(url), push); } catch { location.href = url; }
   };
   document.addEventListener("click", (ev) => {
+    const copy = ev.target.closest("[data-copy]");
+    if (copy) return void navigator.clipboard.writeText($("#" + copy.dataset.copy).textContent).then(() => toast("Copied. Now paste it into Claude Code."), () => toast("Could not copy. It is under “For your developer”."));
     const a = ev.target.closest("a");
     if (!a || ev.defaultPrevented || ev.button || ev.metaKey || ev.ctrlKey || ev.shiftKey) return;
     const to = new URL(a.getAttribute("href"), location.href); // a boat in the picture has no .pathname of its own

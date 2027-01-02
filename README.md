@@ -18,7 +18,7 @@ Open **CoFounder** from Spotlight or your Applications folder. It also opens by 
 | `cofounder pause` / `resume` | stop and start all work |
 | `cofounder review NAME` | review one project now, without waiting for idle time |
 | `cofounder build N` | build accepted idea N now |
-| `cofounder explain` | put waiting ideas that lack it into plain words |
+| `cofounder explain` | put open ideas and finished builds that lack it into plain words; `cofounder explain again` redoes all of them |
 | `cofounder report` | write this week's report now, without posting it |
 | `cofounder updesk-login` | sign in to UpDesk for the weekly report |
 

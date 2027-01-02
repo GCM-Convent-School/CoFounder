@@ -6,7 +6,7 @@
   cofounder pause | resume  stop or restart background work
   cofounder review NAME     review one project now, without waiting for the Mac to be idle
   cofounder build N         build accepted idea N now, or right after the work under way
-  cofounder explain         put waiting ideas that lack it into plain words
+  cofounder explain         put open ideas and finished builds that lack it into plain words (again: all of them)
   cofounder report          write this week's report now; it is not posted
   cofounder updesk-login    connect UpDesk for the weekly report
   cofounder import-upnotes  bring in the old UpNotes engine's memory (once)
@@ -109,7 +109,7 @@ def main(argv):
         locked(lambda: now_please(e, e.build_rushed), wait=True)
     elif cmd == "explain":
         e = engine.Engine(store, forced=True)
-        locked(lambda: now_please(e, lambda: [e.do_explain(p) for p in store.projects() if p["send_ok"]]))
+        locked(lambda: now_please(e, lambda: e.explain_all("again" in args)))
     elif cmd == "report":
         def write():
             week = engine.Engine(store, forced=True).report_week()

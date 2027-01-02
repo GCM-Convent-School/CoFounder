@@ -46,6 +46,8 @@ class Loop(unittest.TestCase):
             return {"ideas": [dict(id=i, pitch="Short", gain=self.gain, today="t", plan="pl", doubt="d") for i in ids]}, info
         if "ideas" in keys:
             return {"ideas": [idea("Idea %s %d" % (os.urandom(3).hex(), n)) for n in range(2)]}, info
+        if "done" in keys:
+            return {"done": "Adding works", "try": ["Add 1 and 2"], "problems": [{"n": 1, "title": "Short title", "when": "You add.", "level": "fix"}]}, info
         if "verdicts" in keys:
             s = store_reader()
             ids = [i["id"] for i in s.ideas("new")]
@@ -299,6 +301,28 @@ class Loop(unittest.TestCase):
         self.assertIn("bad name", self.prompts[0]); self.assertNotIn("no docs", self.prompts[0])
         self.assertEqual(github.git("diff", "--name-only", "origin/main", i["branch"], cwd=repo).split(), ["add.py", "other.py"])
         self.assertEqual(github.git("rev-list", "--count", "origin/main.." + i["branch"], cwd=repo), "1")
+
+    def test_a_known_problem_that_is_gone_leaves_the_list(self):
+        real = self.agy
+        answer = {"approve": False, "problems": ["old one (a.py:1)", "older one"]}
+        agy.run = lambda text, *a, **k: (answer, {"tokens": 1, "secs": 1}) if "approve" in k["schema"]["properties"] else real(text, *a, **k)
+        i = self.accepted(); self.e.build(i); i = self.s.idea(i["id"])
+        told = json.loads(i["told"])
+        self.assertEqual((told["done"], told["note"], list(told["problems"])), ("Adding works", i["build_note"], ["old one (a.py:1)"]))
+        self.s.update(i["id"], found=json.dumps(json.loads(i["found"]) + ["The founder asks: names"])); self.s.set("set:builds_per_day", "3")
+        self.assertTrue(self.e.fix(self.s.idea(i["id"]), [2]))
+        answer = {"approve": False, "problems": ["new one"], "gone": [1, 9]}
+        self.edits = [lambda d: save(d + "/other.py", "x = 1\n")]
+        self.e.build(self.s.idea(i["id"]))
+        self.assertEqual(json.loads(self.s.idea(i["id"])["found"]), ["older one", "new one"])
+
+    def test_long_or_technical_words_are_sent_back_once(self):
+        said = [{"ideas": [{"id": 1, "gain": "The sync in db.go runs"}]}, {"ideas": [{"id": 1, "gain": "Marks arrive"}]}]
+        self.assertEqual(len(engine.wordy(said[0], {"gain": 3})), 2)
+        asked = []
+        self.e.ask = lambda agent, p, parts, *a, **k: asked.append(parts) or said[len(asked) - 1]
+        self.assertEqual(self.e.plainly("explain", self.p, ["x"], {}, {"gain": 3}), said[1])
+        self.assertIn('uses "sync"', asked[1][-1])
 
     def test_build_resumes_after_interruption_without_writing_again(self):
         i, n = self.accepted(), []
