@@ -34,7 +34,7 @@ AGENTS = {
     "desk": ("Antigravity", "Your chief of staff: knows every project and what comes next"),
     "retro": ("Antigravity", "Turns your decisions and the results into lessons"),
     "shared": ("Antigravity", "Finds lessons that hold for several projects"),
-    "build": ("Claude Code", "Writes a change you accepted"),
+    "build": ("Antigravity or Claude", "Writes a change you accepted"),
     "review": ("Antigravity", "Checks a finished change before you see it"),
 }
 DIVISIONS = {
@@ -105,9 +105,9 @@ def offers(i):
     if st == "approved":
         out["accept"] = ("Add this to the plan", "adds the note to the plan they already accepted")
     elif st in ("proposed", "rejected", "expired", "parked", "killed", "build_failed"):
-        out["accept"] = ("Yes, build it this way", "accepts the idea; Claude then builds it, following the note") if code else ("Yes, we will do this", "accepts the idea as a checklist for people, with the note")
+        out["accept"] = ("Yes, build it this way", "accepts the idea; it is then built, following the note") if code else ("Yes, we will do this", "accepts the idea as a checklist for people, with the note")
     if st == "built":
-        out["fix"] = ("Have Claude change this", "sends the finished change back to Claude to do what the note says, and nothing else")
+        out["fix"] = ("Change it like this", "sends the finished change back to the builder to do what the note says, and nothing else")
     if st in ("proposed", "approved", "built", "build_failed"):
         out["reject"] = ("No, drop this idea", "rejects the idea; the note is the reason, and CoFounder learns from it")
     if st in ("proposed", "built"):
@@ -127,7 +127,7 @@ def desk_offers(store):
             if k != "remember":
                 out["%s %d" % (k, i["id"])] = ("%s: %s" % (v[0], what), v[1])
         if i["id"] in queue and not i["build"]:
-            out["build %d" % i["id"]] = ("Build now: %s" % what, "starts Claude on this accepted idea now; one build a day at most")
+            out["build %d" % i["id"]] = ("Build now: %s" % what, "starts building this accepted idea now, within the day's limit")
     for p in store.projects():
         if p["enabled"] and p["send_ok"]:
             out["review " + p["slug"]] = ("Review %s now" % p["name"], "sends the agents through this project now; takes 5 to 10 minutes and part of the weekly quota")
@@ -172,6 +172,21 @@ def on_hold(store):
     return "Finishing pending work before new ideas: " + left if left else ""
 
 
+def builder(store, i=None):
+    """Who writes the code: your choice for this idea, else the one in Settings. It may change between two attempts."""
+    return (i and store.get("builder:%d" % i["id"])) or setting(store, "builder")
+
+
+def read_claude(store):
+    """Claude's weekly % left, or None when it cannot be read."""
+    found = claude.limits()
+    if found:
+        store.set("limits:claude", json.dumps(found))
+        store.set("quota_at:claude", now().isoformat())
+    week = [left for name, left, _ in found if "week" in name]
+    return min(week) if week else None
+
+
 class Engine:
     def __init__(self, store=None, forced=False):
         os.makedirs(HOME, mode=0o700, exist_ok=True)
@@ -198,6 +213,8 @@ class Engine:
         except agy.SignIn as e:
             self.block("agy", str(e))
         self.store.set("quota", "" if left is None else left)
+        if left is not None and agy.limits:
+            self.store.set("limits:agy", json.dumps(agy.limits))
         self.store.set("quota_at", now().isoformat())
         if left is None:
             self.block("agy", "Antigravity's quota could not be read, so no agent ran.")
@@ -421,9 +438,9 @@ class Engine:
         s, said = self.store, self.store.talk(0)
         ok = {p["slug"]: p for p in s.projects() if p["send_ok"]}
         short = lambda i: {"number": i["id"], "project": ok[i["project"]]["name"], "what": i["pitch"] or i["title"], "gain": i["gain"], "catch": i["doubt"], "status": i["status"],
-                           "who": "Claude" if i["kind"] == "code" else "people", "impact": i["impact"], "confidence": i["confidence"], "effort": i["effort"], "notes": i["reason"], "outcome": i["outcome"]}
+                           "who": builder(s, i) if i["kind"] == "code" else "people", "impact": i["impact"], "confidence": i["confidence"], "effort": i["effort"], "notes": i["reason"], "outcome": i["outcome"]}
         desk = {"today": now().strftime("%A %d %B %Y, %H:%M"), "ideas": [short(i) for i in s.ideas("proposed", "approved", "built", "build_failed", "shipped", "measured") if i["project"] in ok],
-                "build_order": [i["id"] for i in build_queue(s)], "next_reviews": [ok[x]["name"] for x in due(s) if x in ok], "new_reviews_on_hold": on_hold(s) or "no",
+                "builds_today": "%d of %d" % (self.builds_today(), setting(s, "builds_per_day")), "build_order": [i["id"] for i in build_queue(s)], "next_reviews": [ok[x]["name"] for x in due(s) if x in ok], "new_reviews_on_hold": on_hold(s) or "no",
                 "working_now": ["%s on %s" % (j["agent"], j["project"]) for j in s.working() if j["agent"] != "talk"], "background_work": why_wait(s) or "may run now",
                 "private_projects_waiting_for_permission": sum(1 for p in s.projects() if not p["send_ok"])}
         buttons = agy.prompt("button", offers="\n".join("- %s: %s" % (k, v[1]) for k, v in can.items()))
@@ -487,7 +504,7 @@ class Engine:
 
     # --- building an accepted idea. `build` holds where it got to, so it can stop between phases.
     def builds_today(self):
-        return self.store.one("SELECT COUNT(DISTINCT division) n FROM runs WHERE engine='claude' AND at>=?", now().date().isoformat())["n"]
+        return self.store.one("SELECT COUNT(DISTINCT division) n FROM runs WHERE job='build' AND at>=?", now().date().isoformat())["n"]
 
     def next_build(self):
         for i in build_queue(self.store):
@@ -499,9 +516,9 @@ class Engine:
         return None
 
     def may_build(self, i):
-        """Work already under way may finish. Anything that starts Claude anew counts against the day's limit."""
+        """Work already under way may finish. Anything that starts a builder anew counts against the day's limit."""
         started = json.loads(i["build"] or "{}").get("phase", "prepare") != "prepare"
-        return started or self.builds_today() < setting(self.store, "claude_builds_per_day")
+        return started or self.builds_today() < setting(self.store, "builds_per_day")
 
     def fix(self, i, chosen):
         """Queues the reviewer's findings that the founder ticked, and only those."""
@@ -526,8 +543,8 @@ class Engine:
                 self.store.update(i["id"], build=json.dumps(s))
         except Pause:
             raise
-        except claude.SignIn as e:
-            self.store.set("blocked:claude", str(e))
+        except (claude.SignIn, agy.SignIn) as e:
+            self.store.set("blocked:" + ("claude" if isinstance(e, claude.SignIn) else "agy"), str(e))
             s["next_try"] = (now() + datetime.timedelta(hours=1)).isoformat()
             self.store.update(i["id"], build=json.dumps(s))
             raise Pause(str(e))
@@ -549,7 +566,7 @@ class Engine:
         elif not s["ok"]:
             sh(["git", "branch", "-D", branch], github.folder(p, "repo"))
         self.store.set("news", "1")
-        self.notify("#%d %s" % (i["id"], "could not be built" if not s["ok"] and not s.get("was") else "is built. The reviewer found %d problem%s for you to decide on" % (len(found), "" if len(found) == 1 else "s") if found else "is built and ready for you to review"))
+        self.notify("#%d %s" % (i["id"], "looks already done. Check it and confirm" if s["note"].startswith("ALREADY DONE") else "could not be built" if not s["ok"] and not s.get("was") else "is built. The reviewer found %d problem%s for you to decide on" % (len(found), "" if len(found) == 1 else "s") if found else "is built and ready for you to review"))
 
     def drop_build(self, p, tree, copy):
         shutil.rmtree(copy, ignore_errors=True)
@@ -558,10 +575,7 @@ class Engine:
 
     def build_prepare(self, p, i, s, tree, copy, branch):
         self.need_agy()  # no point in writing code nobody can review
-        why = claude.signed_in()
-        if why:
-            raise claude.SignIn(why)
-        self.store.set("blocked:claude", "")
+        self.ready_to_write(i)
         github.update(p)
         self.drop_build(p, tree, copy)
         os.makedirs(os.path.dirname(tree), exist_ok=True)
@@ -574,6 +588,34 @@ class Engine:
         withheld = safe.make_view(tree, files, copy, masks)
         s.update(base=github.git("rev-parse", "HEAD", cwd=tree), withheld=withheld, masks=masks, files=safe.files_in(copy), phase="write")
 
+    def ready_to_write(self, i):
+        if builder(self.store, i) == "Claude":
+            why, low = claude.signed_in(), setting(self.store, "claude_min_quota")
+            left = None if why else read_claude(self.store)
+            if left is not None and left < low:
+                why = "Claude has %d%% of its week left and %d%% is kept for you. Let Antigravity build, or lower the limit in Settings." % (left, low)
+            if why:
+                raise claude.SignIn(why)
+        elif setting(self.store, "model_build_agy") == setting(self.store, "model_review"):
+            raise agy.SignIn("The model that builds must differ from the one that reviews. Change one of them in Settings.")
+        self.store.set("blocked:claude", "")
+
+    def elsewhere(self, p):
+        """What unfinished branches of this project are about, so nothing is built twice."""
+        repo, out = github.folder(p, "repo"), []
+        for b in github.git("for-each-ref", "--sort=-committerdate", "--count=9", "--no-merged", "origin/" + p["branch"], "--format=%(refname:short)", "refs/remotes/origin", cwd=repo).split():
+            said = github.git("log", "--no-merges", "-5", "--format=- %s", "origin/%s..%s" % (p["branch"], b), cwd=repo)
+            if said:
+                out.append("%s\n%s" % (b, said))
+        return safe.scrub("\n".join(out)[:4000])
+
+    def write_code(self, who, text, model, copy, step):
+        """(summary, info) from either builder. Both get the same words and may change only the files in copy."""
+        if who == "Claude":
+            return claude.run(text, model, copy, on_step=step)
+        ans, info = agy.run(text, model, copy, obj(summary=TEXT), minutes=25, on_step=step, write=True)
+        return re.sub(r"\[([^\]\n]+)\]\(file://[^)\s]*\)", r"\1", ans["summary"]), info  # its links point into a copy that is gone by then
+
     def build_write(self, p, i, s, tree, copy, branch):
         note = "# The founder's notes on this idea\n" + i["reason"] if i["reason"] else ""
         spec = "# Accepted idea\n" + idea_text(p, i)
@@ -582,18 +624,22 @@ class Engine:
                  "# The founder's rules for this project\n" + read(github.folder(p, "founder.md"), "None."),
                  "# What we know about the product\n" + read(github.folder(p, "brain.md"), "Nothing yet."), spec, note,
                  self.job("build", max_lines=MAX_CHANGED_LINES)]
+        if not s["fails"]:
+            others = self.elsewhere(p)
+            parts.append("# Unfinished work on other branches of this project, by title only\n" + others if others else "")
         if s["fails"]:
             parts.append("# Your earlier attempt is already in the files, but it is not ready\nFix these problems and change nothing else. If you notice other problems, leave them and name them in your summary:\n\n" + "\n\n".join(s["fails"]))
-        model = setting(self.store, "model_build")
+        who = builder(self.store, i)
+        eng, model = ("claude", setting(self.store, "model_build")) if who == "Claude" else ("agy", setting(self.store, "model_build_agy"))
         job = Job(self.store, "build", p["slug"], i["id"], model=model)
         try:
-            s["summary"], info = claude.run("\n\n".join(x for x in parts if x), model, copy, on_step=job.step)
+            s["summary"], info = self.write_code(who, "\n\n".join(x for x in parts if x), model, copy, job.step)
             job.end(True)
-            self.store.log("build", True, p["slug"], "claude", str(i["id"]), model, info["tokens"], info["secs"])
-        except claude.SignIn:
+            self.store.log("build", True, p["slug"], eng, str(i["id"]), model, info["tokens"], info["secs"])
+        except (claude.SignIn, agy.SignIn):
             raise
-        except claude.ClaudeError as e:
-            self.store.log("build", False, p["slug"], "claude", str(i["id"]), model, error=safe.scrub(str(e)))
+        except (claude.ClaudeError, agy.AgyError) as e:
+            self.store.log("build", False, p["slug"], eng, str(i["id"]), model, error=safe.scrub(str(e)))
             raise
         finally:
             self.store.write("UPDATE jobs SET ended=? WHERE id=? AND ended=''", now().isoformat(), job.id)
@@ -604,6 +650,8 @@ class Engine:
             safe.take_back(copy, tree, s["files"], s["withheld"], s["masks"])
             s["files"] = sorted(set(s["files"]) | set(safe.files_in(copy)))  # so a file made now can be removed in a later round
             fails = policy(tree)
+            if fails == [UNCHANGED] and s["summary"].strip().startswith("ALREADY DONE"):
+                return s.update(ok=False, note=s["summary"].strip(), phase="done")
         except safe.Refused as e:
             fails = [str(e)]
         s["unchecked"] = []
@@ -623,7 +671,7 @@ class Engine:
                                      "# Idea\n" + idea_text(p, i),
                                      "# Already known, the founder decided to leave these. Do not list them again\n" + "\n".join("- " + x for x in s["left"]) if s.get("left") else "", "# Diff\n" + diff[:150000], self.job("review")],
                        obj(approve={"type": "boolean"}, problems={"type": "array", "items": TEXT}), copy, "")
-        # Claude does not act on these by itself. The founder ticks the ones worth fixing.
+        # The builder does not act on these by itself. The founder ticks the ones worth fixing.
         s["found"] = s.get("left", []) + ([] if ans["approve"] else ans["problems"] or ["The reviewer did not approve and gave no reason."])
         s["phase"] = "commit"
 
@@ -832,6 +880,9 @@ FORBIDDEN = re.compile(
     r"|(^|/)(node_modules|vendor)/|(credential|secret|service[-_]?account)[^/]*\.(json|ya?ml|toml|txt)$|\.(db|sqlite3?|pem|key|p12|pfx)$", re.I)
 
 
+UNCHANGED = "No files were changed."
+
+
 def policy(tree):
     github.git("add", "-A", "-N", ".", cwd=tree)
     raw = github.git("-c", "core.quotepath=false", "diff", "--numstat", "--no-renames", "--no-ext-diff", cwd=tree)
@@ -846,7 +897,7 @@ def policy(tree):
 
 def judge_change(numstat, deleted, added=""):
     if not numstat:
-        return ["No files were changed."]
+        return [UNCHANGED]
     fails, total = [], 0
     for add, rem, name in numstat:
         if not add.isdigit():

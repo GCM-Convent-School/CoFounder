@@ -1,5 +1,5 @@
 import io
-import datetime, unittest
+import datetime, json, os, unittest
 import base
 from base import idea, project, store, verdict
 import agy, claude, engine, github, sense
@@ -112,6 +112,19 @@ class Core(unittest.TestCase):
         self.assertIn("--strict-mcp-config", c)
         self.assertFalse([x for x in c + chat + seen["cmd"] if "dangerously" in x or "bypass" in x])
 
+    def test_a_build_may_write_in_one_folder_only(self):
+        d = os.path.realpath("/tmp")
+        rules = json.loads(agy.settings(d))["permissions"]
+        self.assertEqual(rules, {"allow": ["write_file(%s)" % d], "deny": ["command(*)", "mcp(*)"]})
+        self.assertNotIn("allow", json.loads(agy.settings())["permissions"])
+
+    def test_limits_of_both_engines_are_read(self):
+        found = agy.parse_limits("Gemini Models\tWeekly Limit Remaining\t95%\t2027-01-05T17:27:25Z\nGemini Models\tFive Hour Limit Remaining\t80%\t\n")
+        self.assertEqual([x[:2] for x in found], [["Gemini Models Weekly", 95], ["Gemini Models Five Hour", 80]])
+        self.assertTrue(found[0][2])
+        self.assertEqual(claude.parse_limits("Current session: 5% used · resets Jan 2 at 11:40am (Asia/Calcutta)\nCurrent week (all models): 57% used · resets Jan 4 at 12:30am (Asia/Calcutta)\n\nLast 24h · 420 requests"),
+                         [["Current session", 95, "Jan 2 at 11:40am"], ["Current week (all models)", 43, "Jan 4 at 12:30am"]])
+
     def test_markdown_is_unwrapped(self):
         for t in ("- a", "```markdown\n- a\n```", '```json\n{"lessons": "- a"}\n```', '{"x": "- a"}'):
             self.assertEqual(plain_markdown(t), "- a")
@@ -124,7 +137,7 @@ class Core(unittest.TestCase):
             self.assertNotIn("{{", agy.prompt(a, division="a", focus="b", max_lines=5, offers="- none"))
 
     def test_settings_refuse_nonsense(self):
-        for k, v in (("agy_min_quota", "10"), ("claude_builds_per_day", "2"), ("ideas_per_project", "4"), ("report_day", "Someday"), ("model_scan", "a b"), ("model_scan", "--x")):
+        for k, v in (("agy_min_quota", "10"), ("builds_per_day", "11"), ("builder", "Cursor"), ("ideas_per_project", "4"), ("report_day", "Someday"), ("model_scan", "a b"), ("model_scan", "--x")):
             self.assertRaises(ValueError, check_setting, k, v)
         self.assertEqual(check_setting("idle_minutes", " 15 "), 15)
 

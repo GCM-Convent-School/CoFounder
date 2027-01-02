@@ -13,9 +13,11 @@ class Loop(unittest.TestCase):
         self.s = store()
         self.up = base.make_repo("demo", FILES)
         self.p = project(self.s)
-        self.saved = [(m, n, getattr(m, n)) for m, n in ((agy, "run"), (agy, "weekly_quota"), (claude, "run"), (claude, "signed_in"), (github, "gh"),
+        self.saved = [(m, n, getattr(m, n)) for m, n in ((agy, "run"), (agy, "weekly_quota"), (claude, "run"), (claude, "signed_in"), (claude, "limits"), (github, "gh"),
                                                         (checks, "run"), (checks, "fetch_dependencies"), (engine, "why_wait"), (sense, "main_checks"))]
         agy.weekly_quota, claude.signed_in = lambda: 90, lambda: ""
+        claude.limits = lambda: [["Current week (all models)", 50, ""]]
+        self.s.set("set:builder", "Claude"); self.s.set("set:builds_per_day", "1")
         github.gh, checks.fetch_dependencies = lambda *a: "2", lambda *a: []
         engine.Engine.notify = lambda self, t: None
         self.prompts, self.strict, self.approve, self.gain = [], False, [True], "Less typing"
@@ -30,9 +32,12 @@ class Loop(unittest.TestCase):
             setattr(m, n, f)
         self.s.close()
 
-    def agy(self, text, model, cwd, schema, minutes=15, on_step=None):
+    def agy(self, text, model, cwd, schema, minutes=15, on_step=None, write=False):
         on_step and on_step("Reading add.py")
         self.prompts.append(text)
+        self.assertEqual(write, "summary" in schema["properties"])  # only a build may write
+        if write:
+            return {"summary": self.edits.pop(0)(cwd) or "Adds properly now."}, {"tokens": 5, "secs": 1}
         keys, info = set(schema["properties"]), {"tokens": 10, "secs": 1}
         if "ideas" in keys and "gain" in schema["properties"]["ideas"]["items"]["properties"]:
             s = store_reader()
@@ -135,6 +140,58 @@ class Loop(unittest.TestCase):
         self.assertEqual(self.e.builds_today(), 1)
         self.accepted("Another matter")
         self.assertIsNone(self.e.next_build())  # one build a day
+
+    def test_either_engine_builds_and_an_idea_can_have_its_own(self):
+        self.s.set("set:builder", ""); self.s.set("set:builds_per_day", "")
+        claude.run = lambda *a, **k: self.fail("Claude was not chosen")
+        for n in range(3):
+            self.edits, self.approve = [self.fix], [True]
+            i = self.accepted("Job %d" % n)
+            self.assertEqual(self.e.next_build()["id"], i["id"])
+            self.e.build(i)
+            self.assertEqual(self.s.idea(i["id"])["status"], "built", self.s.idea(i["id"])["build_note"])
+        self.assertEqual([r["engine"] for r in self.s.rows("SELECT engine FROM runs WHERE job='build'")], ["agy"] * 3)
+        i = self.accepted("One more")
+        self.assertIsNone(self.e.next_build())  # three a day
+        self.s.set("set:builds_per_day", "4"); self.s.set("builder:%d" % i["id"], "Claude")
+        claude.run, self.edits, self.approve = self.claude, [self.fix], [True]
+        self.e.build(self.e.next_build())
+        self.assertEqual(self.s.one("SELECT engine FROM runs WHERE job='build' ORDER BY id DESC")["engine"], "claude")
+
+    def test_switching_halfway_carries_on_with_the_same_files(self):
+        """One engine starts, its work fails a check, the other finishes it."""
+        self.strict, sense.main_checks = True, lambda p: {}
+        i = self.accepted()
+
+        def half(d):
+            save(d + "/other.py", "x = 1\n")
+            self.s.set("builder:%d" % i["id"], "Antigravity")
+        self.edits = [half, self.fix]
+        self.e.build(i)
+        self.assertEqual([r["engine"] for r in self.s.rows("SELECT engine FROM runs WHERE job='build'")], ["claude", "agy"])
+        self.assertEqual(github.git("diff", "--name-only", "origin/main", self.s.idea(i["id"])["branch"], cwd=github.folder(self.p, "repo")).split(), ["add.py", "other.py"])
+
+    def test_work_that_is_already_done_is_not_built_again(self):
+        base.git(self.up, "checkout", "-q", "-b", "side"); base.git(self.up, "commit", "-q", "--allow-empty", "-m", "Make add really add"); base.git(self.up, "checkout", "-q", "main")
+        self.s.set("set:builder", "Antigravity")
+        self.edits = [lambda d: "ALREADY DONE: add.py line 2"]
+        i = self.accepted(); self.e.build(i); i = self.s.idea(i["id"])
+        self.assertIn("Make add really add", self.prompts[0])
+        self.assertEqual((i["status"], i["branch"], i["build_note"], len(self.prompts)), ("build_failed", "", "ALREADY DONE: add.py line 2", 1))
+        self.approve = [True]
+        # saying so while changing files does not count
+        self.edits = [lambda d: self.fix(d) or "ALREADY DONE: everywhere"]
+        j = self.accepted("Again"); self.e.build(j)
+        self.assertEqual(self.s.idea(j["id"])["status"], "built")
+
+    def test_claude_stops_when_little_of_its_week_is_left(self):
+        claude.limits = lambda: [["Current session", 90, ""], ["Current week (all models)", 19, ""]]
+        i = self.accepted()
+        self.assertRaises(engine.Pause, self.e.build, i)
+        self.assertIn("19%", self.s.get("blocked:claude")); self.assertEqual(self.prompts, [])
+        claude.limits = lambda: []  # unreadable is not a reason to stop
+        self.e.build(self.s.idea(i["id"]))
+        self.assertEqual((self.s.idea(i["id"])["status"], self.s.get("blocked:claude")), ("built", ""))
 
     def test_failures_go_back_to_the_builder_then_give_up(self):
         self.strict, sense.main_checks = True, lambda p: {}

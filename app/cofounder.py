@@ -98,7 +98,7 @@ def main(argv):
             sys.exit("This project is private. Allow its code to go to Antigravity in the dashboard first.")
         e = engine.Engine(store, forced=True)
         if not e.may_build(i):
-            sys.exit("Claude has already built today. This one is next in line.")
+            sys.exit("Today's builds are used up. This one is next in line. You can raise the limit in Settings.")
         locked(lambda: now_please(e, lambda: e.build(i)))
     elif cmd == "explain":
         e = engine.Engine(store, forced=True)

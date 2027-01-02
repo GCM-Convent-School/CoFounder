@@ -1,5 +1,6 @@
 Build the accepted idea in this codebase. The founder accepted it; do that and nothing more. If the founder's notes and the idea disagree, the notes win.
 
+- First check whether this is already in the code, or clearly finished on one of the other branches listed. If all of it is, change nothing and start your summary with ALREADY DONE, then say where: the files and lines, or the branch. If only part of it is, build only what is missing and say what was there. Never claim this without having read the code.
 - Edit the files directly. You cannot run commands. The project's own checks run after you, and you are sent any failure.
 - Match the surrounding style. No new dependencies and no new build step.
 - Add or extend a test when you change behaviour and the project has tests. Never weaken, skip or delete an existing test.

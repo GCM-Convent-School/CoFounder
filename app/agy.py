@@ -1,4 +1,5 @@
 """Runs one Antigravity job. All of CoFounder's thinking goes through here."""
+import datetime
 import json
 import os
 import re
@@ -9,8 +10,8 @@ import time
 
 from conf import APP, PATH, kill, path
 
-# Agents get no shell and no MCP servers, and can never write files: builds are written by Claude Code.
-DENY = ["command(*)", "mcp(*)", "write_file(*)"]
+# Agents get no shell and no MCP servers. Only a build may write, and only inside its own copy of the project.
+DENY = ["command(*)", "mcp(*)"]
 
 
 class AgyError(Exception):
@@ -52,6 +53,21 @@ def parse_usage(text):
     return min(found) if found else None
 
 
+def parse_limits(text):
+    """[name, % left, when it starts again] for every limit it lists."""
+    out = []
+    for name, left, at in re.findall(r"(?m)^(.+?) Limit Remaining\s+(\d+)%[ \t]*(\S*)", text):
+        try:
+            at = datetime.datetime.strptime(at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).astimezone().strftime("%-d %b, %H:%M")
+        except ValueError:
+            at = ""
+        out.append([" ".join(name.split()), int(left), at])
+    return out
+
+
+limits = []  # every limit in the last reading, for the Settings page
+
+
 def weekly_quota():
     """Percentage of the week left, or None when unknown. Raises SignIn when only the person can fix it."""
     for wait in (3, 0):  # now and then it prints nothing; one failed read should not cost an hour
@@ -61,6 +77,7 @@ def weekly_quota():
             return None
         left = parse_usage(p.stdout)
         if left is not None:
+            limits[:] = parse_limits(p.stdout)
             return left
         if needs_person(p.stdout + p.stderr):
             raise SignIn(needs_person(p.stdout + p.stderr))
@@ -68,8 +85,11 @@ def weekly_quota():
     return None
 
 
-def settings():
-    return json.dumps({"permissions": {"deny": DENY}})
+def settings(folder=""):
+    """folder: the only place this job may write. Without it, nothing can be written."""
+    if folder:
+        return json.dumps({"permissions": {"allow": ["write_file(%s)" % os.path.realpath(folder)], "deny": DENY}})
+    return json.dumps({"permissions": {"deny": DENY + ["write_file(*)"]}})
 
 
 def chat_command(model):
@@ -84,7 +104,7 @@ def step_text(u, cwd):
         return ""
     info = u.get("tool_info") or {}
     name, args = info.get("name") or u.get("tool_name") or "", {k.lower(): v for k, v in (info.get("parameters") or {}).items() if isinstance(v, (str, int))}
-    where = str(args.get("path") or args.get("absolutepath") or args.get("directorypath") or args.get("searchpath") or args.get("searchdirectory") or "")
+    where = str(args.get("path") or args.get("absolutepath") or args.get("directorypath") or args.get("searchpath") or args.get("searchdirectory") or args.get("targetfile") or args.get("filepath") or args.get("file_path") or "")
     where = where.replace(os.path.realpath(cwd), "").replace(cwd, "").strip("/") or "the project"
     what = str(args.get("query") or args.get("pattern") or "")[:80]
     if name == "read_file":
@@ -95,13 +115,15 @@ def step_text(u, cwd):
         return "Searching %s for “%s”" % (where, what)
     if name == "list_dir":
         return "Looking through %s" % where
+    if "edit" in name or "write" in name or "replace" in name:
+        return "Changing %s" % where
     return name.replace("_", " ").capitalize()
 
 
-def run(text, model, cwd, schema, minutes=15, on_step=None):
+def run(text, model, cwd, schema, minutes=15, on_step=None, write=False):
     """Returns (answer, info). The answer always follows the schema. on_step is told what the agent is doing."""
     cmd = [binary(), "-p", text, "--model", model, "--sandbox", "--mode", "accept-edits",
-           "--settings", settings(),
+           "--settings", settings(cwd if write else ""),
            "--output-format", "stream-json", "--print-timeout", "%dm" % minutes, "--json-schema", json.dumps(schema)]
     start = time.time()
     # stdin must be closed: agy waits forever on an open pipe.

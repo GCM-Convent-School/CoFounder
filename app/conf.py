@@ -19,7 +19,9 @@ SETTINGS = {
     "report_day": ("Monday", "day", None, None, "Day of the weekly report"),
     "ideas_per_project": (3, "int", 1, 3, "Most ideas per project each week"),
     "agy_min_quota": (40, "int", 40, 95, "Stop Antigravity below this % of its weekly quota"),
-    "claude_builds_per_day": (1, "int", 0, 1, "Claude builds per day"),
+    "claude_min_quota": (20, "int", 0, 95, "Stop Claude builds below this % of its weekly quota"),
+    "builder": ("Antigravity", "builder", None, None, "Who builds, unless you choose otherwise for an idea"),
+    "builds_per_day": (3, "int", 0, 10, "Builds per day, by both together"),
     "model_scan": ("gemini-4-hydrogen-high", "model", None, None, "Model that finds ideas"),
     "model_critic": ("gemini-helium-high", "model", None, None, "Model that challenges ideas (must differ)"),
     "model_brain": ("gemini-helium-medium", "model", None, None, "Model that studies a project"),
@@ -27,11 +29,13 @@ SETTINGS = {
     "model_review": ("gemini-helium-high", "model", None, None, "Model that reviews builds"),
     "model_explain": ("gemini-helium-medium", "model", None, None, "Model that puts ideas in plain words"),
     "model_talk": ("gemini-helium-low", "model", None, None, "Model that talks with you (a low one answers fastest)"),
+    "model_build_agy": ("gemini-4-hydrogen-high", "model", None, None, "Antigravity model that builds (must differ from the reviewer)"),
     "model_build": ("opus", "model", None, None, "Claude model that builds"),
     "pending_first": ("Yes", "yesno", None, None, "Finish pending work before looking for new ideas"),
     "open_by_itself": ("Yes", "yesno", None, None, "Open the dashboard when I come back and something new is waiting (once a day at most)"),
     "updesk_project": ("", "text", None, None, "UpDesk project for the weekly report"),
 }
+BUILDERS = ("Antigravity", "Claude")
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 OWNERS = ["modidiviyansh", "GCM-Convent-School"]
 ME = "modidiviyansh"
@@ -91,6 +95,8 @@ def check_setting(name, value):
         raise ValueError("%s: choose a weekday." % label)
     if kind == "yesno" and value not in ("Yes", "No"):
         raise ValueError("%s: choose Yes or No." % label)
+    if kind == "builder" and value not in BUILDERS:
+        raise ValueError("%s: choose Antigravity or Claude." % label)
     if kind == "model" and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,80}$", value):
         raise ValueError("%s: use the model's name, without spaces." % label)
     if kind == "text" and (len(value) > 100 or "\n" in value):

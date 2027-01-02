@@ -1,9 +1,10 @@
-"""Runs Claude Code for the one job it has: writing a change the founder accepted."""
+"""Runs Claude Code for the one job it has: writing a change the founder accepted, when Claude is the chosen builder."""
 import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -40,6 +41,24 @@ def signed_in():
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return "" if p.returncode == 0 else "Claude Code is signed out. Run claude auth login in Terminal."
+
+
+def parse_limits(text):
+    """[name, % left, when it starts again] for every limit Claude lists."""
+    return [[name.strip(), max(0, 100 - int(used)), at.strip()] for name, used, at in re.findall(r"(?m)^(Current [^:\n]+): (\d+)% used(?: · resets ([^(\n]+))?", text)]
+
+
+def limits():
+    """The same numbers as /usage. Costs no tokens. Empty when they cannot be read."""
+    exe = shutil.which("claude", path=PATH)
+    if not exe:
+        return []
+    try:
+        p = subprocess.run([exe, "-p", "/usage", "--output-format", "json", "--strict-mcp-config", "--no-session-persistence"], cwd=tempfile.gettempdir(),
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45, env=environment())
+        return parse_limits(str(json.loads(p.stdout).get("result", "")))
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        return []
 
 
 def environment():

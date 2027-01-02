@@ -11,6 +11,7 @@ class Web(unittest.TestCase):
     @classmethod
     def setUpClass(c):
         store().close()
+        web.refresh = lambda s: None  # tests never ask the real engines
         c.srv = web.http.server.ThreadingHTTPServer(("127.0.0.1", PORT), web.Handler)
         threading.Thread(target=c.srv.serve_forever, daemon=True).start()
 
@@ -109,7 +110,22 @@ class Web(unittest.TestCase):
         self.s.update(self.i, status="approved", decided="2020-01-01T00:00:00", pitch="Older decision")
         r = self.req("POST", "/idea/%d/decide" % j, {"do": "accept", "note": ""})[2]
         body = self.req("GET", r.headers["Location"])[1]
-        self.assertIn("after 1 other.", body); self.assertIn("Claude builds “Older decision”", body); self.assertIn("1 more after it", body)
+        self.assertIn("after 1 other.", body); self.assertIn("Antigravity builds “Older decision”", body); self.assertIn("1 more after it", body)
+
+    def test_you_choose_who_builds_and_see_what_each_has_left(self):
+        self.s.set("limits:claude", json.dumps([["Current week <all>", 43, "Jan 4"]])); self.s.set("quota_at:claude", "2027-01-02T10:00:00")
+        body = self.req("GET", "/settings")[1]
+        self.assertIn("43% left", body); self.assertIn("Current week &lt;all&gt;", body); self.assertIn("Not read yet", body)
+        self.s.update(self.i, status="approved", decided="2020-01-01T00:00:00")
+        self.assertIn("Switch to Claude", self.req("GET", "/idea/%d" % self.i)[1])
+        self.req("POST", "/idea/%d/builder" % self.i, {"to": "Claude"})
+        self.assertEqual((web.engine.builder(self.s, self.s.idea(self.i)), web.engine.builder(self.s)), ("Claude", "Antigravity"))
+        self.assertIn("Next for Claude", self.req("GET", "/")[1])
+        self.req("POST", "/builder", {"to": "Claude"}); self.assertEqual(web.engine.builder(self.s), "Claude")
+        self.assertEqual(self.req("POST", "/builder", {"to": "Cursor"})[0], 400)
+        self.assertEqual(self.req("POST", "/settings", {"model_build_agy": "same", "model_review": "same"})[0], 400)
+        self.s.update(self.i, status="build_failed", build_note="ALREADY DONE: a.py")
+        self.assertIn("This looks already done", self.req("GET", "/idea/%d" % self.i)[1])
 
     def test_talking_leads_to_a_decision_only_when_you_press(self):
         i, hub, asked = self.i, web.live.HUB, []
