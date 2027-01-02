@@ -74,7 +74,7 @@ def main(argv):
     elif cmd == "status":
         nxt = engine.due(store)
         print(store.get("doing") or engine.why_wait(store) or "Ready")
-        print("Next: " + (", ".join(nxt) or "nothing is due"))
+        print(engine.on_hold(store) or "Next: " + (", ".join(nxt) or "nothing is due"))
         for k in ("agy", "claude"):
             if store.get("blocked:" + k):
                 print("Needs you: " + store.get("blocked:" + k))

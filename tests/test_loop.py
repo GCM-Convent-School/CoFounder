@@ -91,9 +91,29 @@ class Loop(unittest.TestCase):
         self.assertEqual(self.s.one("SELECT status FROM reviews")["status"], "done")
 
     def test_one_project_a_day(self):
+        self.s.set("set:pending_first", "No")
         project(self.s, "other", commits=-1)
         self.e.review(self.e.open_review())
         self.assertIsNone(self.e.open_review())
+
+    def test_pending_work_comes_before_new_ideas(self):
+        """Accepted, unchecked and undecided work each hold back a new review. Checklists, dropped ideas and projects that are off do not."""
+        i = self.accepted()["id"]
+        for st, kind, held in (("approved", "code", True), ("built", "code", True), ("build_failed", "code", True), ("proposed", "people", True),
+                               ("approved", "people", False), ("rejected", "code", False), ("parked", "code", False), ("shipped", "code", False)):
+            self.s.update(i, status=st, kind=kind)
+            self.assertEqual(bool(engine.on_hold(self.s)), held, (st, kind))
+            if held:
+                self.assertIsNone(self.e.open_review())
+        self.s.update(i, status="built", kind="code")
+        self.s.set_project("demo", enabled=0)
+        self.assertEqual(engine.on_hold(self.s), "")
+        self.s.set_project("demo", enabled=1)
+        under_way = self.e.start_review("demo")["id"]
+        self.assertEqual(self.e.open_review()["id"], under_way)
+        self.s.write("DELETE FROM reviews")
+        self.s.set("set:pending_first", "No")
+        self.assertEqual(self.e.open_review()["project"], "demo")
 
     def test_remarks_and_notes_reach_the_prompts(self):
         self.s.write("INSERT INTO remarks VALUES('build','Prefer boring code')")

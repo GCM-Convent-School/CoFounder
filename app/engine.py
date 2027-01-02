@@ -161,6 +161,17 @@ def due(store, today=None):
     return [s for _, s in sorted(out)]
 
 
+def on_hold(store):
+    """Why no new review starts: '' or what has to be finished first. People's checklists do not hold anything up."""
+    if setting(store, "pending_first") != "Yes":
+        return ""
+    on = {p["slug"] for p in store.projects() if p["enabled"] and p["send_ok"]}
+    count = lambda ideas: sum(1 for i in ideas if i["project"] in on)
+    left = ((count(build_queue(store)), "to build"), (count(store.ideas("built", "build_failed")), "for you to check"), (count(store.ideas("proposed")), "for you to decide"))
+    left = ", ".join("%d %s" % x for x in left if x[0])
+    return "Finishing pending work before new ideas: " + left if left else ""
+
+
 class Engine:
     def __init__(self, store=None, forced=False):
         os.makedirs(HOME, mode=0o700, exist_ok=True)
@@ -412,7 +423,7 @@ class Engine:
         short = lambda i: {"number": i["id"], "project": ok[i["project"]]["name"], "what": i["pitch"] or i["title"], "gain": i["gain"], "catch": i["doubt"], "status": i["status"],
                            "who": "Claude" if i["kind"] == "code" else "people", "impact": i["impact"], "confidence": i["confidence"], "effort": i["effort"], "notes": i["reason"], "outcome": i["outcome"]}
         desk = {"today": now().strftime("%A %d %B %Y, %H:%M"), "ideas": [short(i) for i in s.ideas("proposed", "approved", "built", "build_failed", "shipped", "measured") if i["project"] in ok],
-                "build_order": [i["id"] for i in build_queue(s)], "next_reviews": [ok[x]["name"] for x in due(s) if x in ok],
+                "build_order": [i["id"] for i in build_queue(s)], "next_reviews": [ok[x]["name"] for x in due(s) if x in ok], "new_reviews_on_hold": on_hold(s) or "no",
                 "working_now": ["%s on %s" % (j["agent"], j["project"]) for j in s.working() if j["agent"] != "talk"], "background_work": why_wait(s) or "may run now",
                 "private_projects_waiting_for_permission": sum(1 for p in s.projects() if not p["send_ok"])}
         buttons = agy.prompt("button", offers="\n".join("- %s: %s" % (k, v[1]) for k, v in can.items()))
@@ -730,6 +741,8 @@ class Engine:
             p = self.store.project(r["project"])
             if p["enabled"] and p["send_ok"] and r["next_try"] <= now().isoformat():
                 return r
+        if on_hold(self.store):
+            return None
         if self.store.one("SELECT COUNT(*) n FROM reviews WHERE started>=?", now().date().isoformat())["n"] >= setting(self.store, "projects_per_day"):
             return None
         busy = {r["project"] for r in self.store.rows("SELECT project FROM reviews WHERE status='open'")}

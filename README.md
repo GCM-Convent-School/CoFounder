@@ -24,7 +24,7 @@ Open **CoFounder** from Spotlight or your Applications folder. It also opens by 
 
 ## When it works
 
-Only when the Mac has been idle for 10 minutes and is plugged in. One project a day, each project once a week. If you come back, it finishes the current step, stops, and carries on later.
+Only when the Mac has been idle for 10 minutes and is plugged in. Pending work comes first: it builds what you accepted, and looks for new ideas only when nothing is left to build, check or decide (Settings can turn this off). Then one project a day, each project once a week at most. If you come back, it finishes the current step, stops, and carries on later.
 
 ## Install
 

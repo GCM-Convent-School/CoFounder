@@ -133,9 +133,10 @@ class Pages:
             stop = '<p class="dim">Stopping after this step.</p>' if self.s.get("stop") else self.button("/stop", "Stop after this step")
             return "".join(b) + ('<p class="dim">%s</p>' % e(self.s.get("doing")) if self.s.get("doing") else "") + stop
         q = engine.build_queue(self.s)
-        nxt = [x for x in engine.due(self.s)]
+        hold = engine.on_hold(self.s)
+        nxt = [] if hold else engine.due(self.s)
         acts = (self.button("/idea/%d/build" % q[0]["id"], "Build it now", True, back="home") if q and engine.Engine(self.s).may_build(q[0]) else "") + (self.button("/project/%s/review" % nxt[0], "Review %s now" % self.names[nxt[0]], back="home") if nxt else "")
-        line = "Next for Claude: %s." % (q[0]["pitch"] or q[0]["title"]) if q else "Next review: %s." % self.names[nxt[0]] if nxt else "Every project was reviewed this week."
+        line = "Next for Claude: %s." % (q[0]["pitch"] or q[0]["title"]) if q else hold + "." if hold else "Next review: %s." % self.names[nxt[0]] if nxt else "Every project was reviewed this week."
         return '<div class="box"><b>The team is waiting</b><p>%s %s</p><div class="acts">%s</div></div>' % (e(line), e(why + "." if why else "It starts within two minutes."), acts)
 
     def flow(self):
@@ -231,7 +232,7 @@ class Pages:
         doing = self.s.get("doing") or engine.why_wait(self.s)
         if not doing:
             nxt = engine.due(self.s)
-            doing = "Next: %s" % self.names[nxt[0]] if nxt else "Everything is up to date"
+            doing = engine.on_hold(self.s) or ("Next: %s" % self.names[nxt[0]] if nxt else "Everything is up to date")
         return '<p class="dim">%s</p>' % e(doing)
 
     # --- the home page: one thing at a time
@@ -320,12 +321,14 @@ class Pages:
     def all_done(self, done):
         s, count = self.s, lambda *st: len(self.s.ideas(*st))
         code = engine.build_queue(s)
+        hold = engine.on_hold(s)
         nxt = [self.names[x] for x in engine.due(s) if x in self.names]
         b = ['<article class="card"><div class="water">%s</div><h1>%s</h1>' % (harbour.strip(4, now().hour), "That is everything for today" if done else "Nothing needs you right now")]
         if done:
             b.append("<p>You made %d decision%s.</p>" % (done, "" if done == 1 else "s"))
         b.append("<h3>What happens next</h3><p>%s</p>" % (
             "Claude builds “%s” when the Mac is idle and plugged in. You will see it here when it is ready.%s" % (e(code[0]["pitch"] or code[0]["title"]), " %d more after it, one a day at most." % (len(code) - 1) if len(code) > 1 else "") if code else
+            e(hold) + "." if hold else
             "CoFounder reviews %s next, when the Mac is idle and plugged in." % e(nxt[0]) if nxt else "Every project was reviewed this week. The next round starts by itself."))
         b.append('<p class="dim">So far: %d accepted, %d built, %d live, %d measured.</p></article>' % (count(*engine.ACCEPTED), count("built"), count("shipped", "measured"), count("measured")))
         good = [i for i in s.ideas("measured") if i["outcome"].startswith("better")]

@@ -28,6 +28,7 @@ SETTINGS = {
     "model_explain": ("gemini-helium-medium", "model", None, None, "Model that puts ideas in plain words"),
     "model_talk": ("gemini-helium-low", "model", None, None, "Model that talks with you (a low one answers fastest)"),
     "model_build": ("opus", "model", None, None, "Claude model that builds"),
+    "pending_first": ("Yes", "yesno", None, None, "Finish pending work before looking for new ideas"),
     "open_by_itself": ("Yes", "yesno", None, None, "Open the dashboard when I come back and something new is waiting (once a day at most)"),
     "updesk_project": ("", "text", None, None, "UpDesk project for the weekly report"),
 }
