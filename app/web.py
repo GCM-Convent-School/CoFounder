@@ -20,7 +20,7 @@ import github
 import harbour
 import live
 import sense
-from conf import APP, BUILDERS, DAYS, PORT, SETTINGS, check_setting, now, path, read, save, setting
+from conf import AGY_MODELS, APP, BUILDERS, CLAUDE_MODELS, DAYS, PORT, SETTINGS, check_setting, is_claude, now, path, read, save, setting
 from store import Store
 
 e = lambda s: H.escape(str(s))  # everything shown may have come from a model or the web
@@ -62,6 +62,9 @@ def refresh(store):
             st = Store(path("state.db"))
             try:
                 engine.read_claude(st)
+                found = agy.models()
+                if found:
+                    st.set("models:agy", json.dumps(found))
                 engine.Engine(st, forced=True).need_agy()
             except (engine.Pause, agy.AgyError, OSError):
                 pass  # recorded; the page shows the reading, or that there is none
@@ -70,6 +73,13 @@ def refresh(store):
         finally:
             _reading.release()
     threading.Thread(target=read_both, daemon=True).start()
+
+
+def model_key(store, agent):
+    """The setting that holds this agent's model."""
+    if agent == "build":
+        return "model_build" if engine.builder(store) == "Claude" else "model_build_agy"
+    return "model_" + {"shared": "retro"}.get(agent, agent)
 
 
 class Problem(Exception):
@@ -148,9 +158,28 @@ class Pages:
         team = "".join('<a href="/agents#%s" title="%s%s" aria-label="%s" class="c%d%s">%s</a>' % (a, t, ", working now" if a in on else "", t, HUE[a], " on" if a in on else "", harbour.glyph(a)) for a, t in TEAM.items())
         why, busy = mac(self.s), [j for j in jobs if j["agent"] != "talk"]
         doing = bool(busy) or bool(self.s.get("doing"))
-        q = self.s.get("quota")
-        state = "<span>%s</span>%s" % ("Working" if doing else "Paused" if self.s.get("paused") else "Idle", "<span>%s%% of the week left</span>" % e(q) if q else "")
-        return {"team": team, "mac": state, "now": self.now(busy, doing, why), "flow": self.flow(), "beam": harbour.BEAM if doing else "", "quota": self.quota()}
+        left = ["%s <b>%d%%</b>" % (who, min(w[1] for w in week)) for who, week, _, _ in self.limits() if week]
+        state = "<span>%s</span>%s" % ("Working" if doing else "Paused" if self.s.get("paused") else "Idle", '<a href="/settings" title="Left of this week">Week left: %s</a>' % " · ".join(left) if left else "")
+        return {"team": team, "mac": state, "now": self.now(busy, doing, why), "flow": self.flow(), "beam": harbour.BEAM if doing else "", "quota": self.quota(), "week": self.week()}
+
+    def limits(self):
+        """(engine, its weekly limits, its short limits, when they were read) for both engines."""
+        for who, key, at in (("Antigravity", "agy", "quota_at"), ("Claude", "claude", "quota_at:claude")):
+            found = json.loads(self.s.get("limits:" + key) or "[]")
+            yield who, [x for x in found if "week" in x[0].lower()], [x for x in found if "week" not in x[0].lower()], self.s.get(at)
+
+    def week(self):
+        """How much of the week each engine has left, readable at a glance."""
+        b = []
+        for who, week, short, at in self.limits():
+            if not week:
+                b.append('<div class="box"><h3>%s</h3><p class="dim">Not read yet</p></div>' % who)
+                continue
+            _, left, again = min(week, key=lambda x: x[1])
+            soon = "".join('<span class="dim">Short limit: %d%% left%s</span>' % (n, ", full again " + e(t) if t else "") for _, n, t in short)
+            b.append('<div class="box"><h3>%s</h3><p><b class="big">%d%%</b> of the week left</p><progress max="100" value="%d" aria-label="%s, week left"></progress><span class="dim">%s</span>%s</div>' % (
+                who, left, left, who, ("Full again %s" % e(again) if again else ""), soon))
+        return "".join(b)
 
     def now(self, jobs, doing, why):
         """Who is working on what, step by step."""
@@ -243,7 +272,8 @@ class Pages:
         b = ['<div class="hero %s">%s<div class="say"><h1>%s</h1>%s</div></div>' % (
                  harbour.sky(now().hour), harbour.scene(self.boats(), now().hour, bool(parts["beam"])), "%s waiting for you" % need if need else "Nothing needs you right now",
                  '<div class="acts"><a class="btn main" href="/decide">Start deciding</a><a class="btn talkto" href="#chat">Talk to CoFounder</a></div>' if need else ""), self.alerts(),
-             '<h2>Working now</h2><div id="now">%s</div><h2>From idea to result</h2><div id="flow" class="flow">%s</div><h2>Your projects</h2><div class="map">' % (parts["now"], parts["flow"])]
+             '<h2>Working now</h2><div id="now">%s</div><h2>Left this week</h2><div id="week">%s</div><h2>From idea to result</h2><div id="flow" class="flow">%s</div><h2>Your projects</h2><div class="map">' % (parts["now"], parts["week"], parts["flow"])]
+        refresh(s)
         for p in s.projects():
             n, r = len(s.ideas("proposed", project=p["slug"])), s.one("SELECT note FROM reviews WHERE project=? AND note!='' ORDER BY id DESC", p["slug"])
             if not p["enabled"]:
@@ -279,11 +309,14 @@ class Pages:
 
     def chat(self, i=None):
         here = "/idea/%d" % i["id"] if i else "/desk"
-        return ('<aside id="chat" data-key="%d" aria-label="Conversation"><div class="about"><span class="face c%d">%s</span><div><b>%s</b><span class="dim">%s</span></div></div>%s'
+        return ('<aside id="chat" data-key="%d" aria-label="Conversation"><div class="about"><span class="face c%d">%s</span><div><b>%s</b><span class="dim">%s</span><a class="dim" href="/agents#%s">%s, change</a></div></div>%s'
                 '<form id="ask" method="post" action="%s/say"><input type="hidden" name="key" value="%s"><textarea id="say" name="text" maxlength="4000" required aria-label="Your message" placeholder="%s"></textarea>'
                 '<div class="acts"><span class="dim">It advises, you decide</span><span><button type="button" id="stop" hidden>Stop</button><button class="main" id="send">Send</button></span></div></form></aside>') % (
-            i["id"] if i else 0, HUE["talk" if i else "desk"], harbour.glyph("talk" if i else "desk"), "Talking about this idea" if i else "Your chief of staff", e(i["pitch"] or i["title"]) if i else "Knows every project and what comes next", self.messages(i), here, e(token()),
+            i["id"] if i else 0, HUE["talk" if i else "desk"], harbour.glyph("talk" if i else "desk"), "Talking about this idea" if i else "Your chief of staff", e(i["pitch"] or i["title"]) if i else "Knows every project and what comes next", "talk" if i else "desk", self.model_name(setting(self.s, "model_talk" if i else "model_desk")), self.messages(i), here, e(token()),
             "Ask, push back, or change the plan" if i else "Ask anything, or say what you want done")
+
+    def model_name(self, model):
+        return e(dict(json.loads(self.s.get("models:agy") or "[]") or AGY_MODELS, **dict(CLAUDE_MODELS)).get(model, model))
 
     def alerts(self):
         out = []
@@ -533,7 +566,7 @@ class Pages:
                 self.button("/project/%s/switch" % p["slug"], on)))
         wait = [p for p in self.s.projects() if not p["send_ok"]]
         if wait:
-            b.append("<h2 id=\"private\">Private code</h2><p>Reviews send code to Antigravity (Google). Secrets, databases, data files and contact details are taken out first. These private projects wait for your OK:</p>")
+            b.append("<h2 id=\"private\">Private code</h2><p>Reviews send code to Antigravity (Google). Builds and conversations send it to Claude (Anthropic) when you chose Claude for them. Secrets, databases, data files and contact details are taken out first. These private projects wait for your OK:</p>")
             b += ['<div class="row"><div>%s<br><span class="dim">%s</span></div>%s</div>' % (e(p["name"]), e(p["repo"]), self.button("/project/%s/send" % p["slug"], "Allow", ok=1)) for p in wait]
         return self.page("Projects", "/projects", "".join(b))
 
@@ -619,12 +652,12 @@ class Pages:
     def agents(self):
         b = ["<h1>Your team</h1><p>They think, draft and build. Nothing is accepted, changed or published without you.</p><div class=\"crew\">"]
         for a, (who, what) in engine.AGENTS.items():
-            key = "model_" + {"shared": "retro", "desk": "talk"}.get(a, a)
-            if a == "build":
-                who = engine.builder(self.s)
-                key += "" if who == "Claude" else "_agy"
-            b.append('<div class="box" id="%s"><div class="who"><span class="face c%d">%s</span><h3>%s</h3></div><p>%s</p><div class="dim">%s · %s</div><details%s><summary>Your remarks</summary>%s</details><details><summary>Instructions</summary><pre>%s</pre></details></div>' % (
-                a, HUE[a], harbour.glyph(a), TEAM[a], e(what), who, e(setting(self.s, key)), " open" if self.s.remark(a) else "",
+            model = setting(self.s, model_key(self.s, a))
+            who = "Claude" if is_claude(model) else "Antigravity"
+            pick = self.form("/agent/%s/model" % a, '<label for="m-%s">Model%s</label><div class="model">%s<button>Use</button></div>' % (
+                a, {"retro": ", shared with the Librarian", "shared": ", shared with the Coach"}.get(a, ""), self.pick("m-" + a, "model", "either" if a in ("build", "talk", "desk") else "model", model)))
+            b.append('<div class="box" id="%s"><div class="who"><span class="face c%d">%s</span><h3>%s</h3></div><p>%s</p><div class="dim">%s</div>%s<details%s><summary>Your remarks</summary>%s</details><details><summary>Instructions</summary><pre>%s</pre></details></div>' % (
+                a, HUE[a], harbour.glyph(a), TEAM[a], e(what), who, pick, " open" if self.s.remark(a) else "",
                 self.form("/agent/%s" % a, '<label for="r-%s">Added to its instructions from the next run</label><textarea id="r-%s" name="text" maxlength="8000">%s</textarea><div class="acts"><button>Save remarks</button></div>' % (a, a, e(self.s.remark(a)))), e(agy.template(a))))
         b.append("</div>" + self.tell() + "<h2>What you told all of them</h2>" + self.form("/tell", '<label for="all">Every agent reads this first</label><textarea id="all" name="all" maxlength="20000">%s</textarea><div class="acts"><button>Save</button></div>' % e(read(path("notes.md")))))
         b.append("<details><summary>What every agent is told first</summary><pre>%s</pre></details>" % e(agy.template("common")))
@@ -664,6 +697,24 @@ class Pages:
             b.append('<p class="dim">%s CoFounder stops using it below %d%% of the week.</p>' % ("Read %s at %s." % (e(day(when)), e(when[11:16])) if when and self.s.get("limits:" + key) else "Not read yet. This takes a few seconds.", setting(self.s, keep)))
         return "".join(b)
 
+    def pick(self, ident, name, kind, now_on):
+        """A list of the models this job may use. One that is no longer offered stays listed while it is in use."""
+        groups = [] if kind == "claude" else [["Antigravity", json.loads(self.s.get("models:agy") or "[]") or AGY_MODELS]]
+        groups += [] if kind == "model" else [["Claude", CLAUDE_MODELS]]
+        if now_on not in [m for _, ms in groups for m, _ in ms]:
+            groups.insert(0, ["In use now", [[now_on, now_on]]])
+        return '<select id="%s" name="%s">%s</select>' % (ident, name, "".join('<optgroup label="%s">%s</optgroup>' % (g, "".join(
+            '<option value="%s"%s>%s</option>' % (e(m), " selected" if m == now_on else "", e(label)) for m, label in ms)) for g, ms in groups))
+
+    def save_settings(self, new):
+        both = dict({k: setting(self.s, k) for k in SETTINGS}, **new)
+        if both["model_scan"] == both["model_critic"]:
+            raise Problem("The model that challenges ideas must differ from the one that finds them.")
+        if both["model_build_agy"] == both["model_review"]:
+            raise Problem("The Antigravity model that builds must differ from the one that reviews.")
+        for k, v in new.items():
+            self.s.set("set:" + k, v)
+
     def settings(self, error=""):
         f = []
         for k, (default, kind, low, high, label) in SETTINGS.items():
@@ -674,6 +725,8 @@ class Pages:
                 box = '<select id="%s" name="%s">%s</select>' % (k, k, "".join("<option%s>%s</option>" % (" selected" if d == v else "", d) for d in ("Yes", "No")))
             elif kind == "builder":
                 box = '<select id="%s" name="%s">%s</select>' % (k, k, "".join("<option%s>%s</option>" % (" selected" if d == v else "", d) for d in BUILDERS))
+            elif kind in ("model", "claude", "either"):
+                box = self.pick(k, k, kind, v)
             elif kind == "int":
                 box = '<input id="%s" type="number" name="%s" value="%s" min="%s" max="%s" required>' % (k, k, e(v), low, high)
             else:
@@ -725,6 +778,15 @@ class Pages:
         if m and m.group(1) in engine.AGENTS:
             s.write("INSERT INTO remarks VALUES(?,?) ON CONFLICT(agent) DO UPDATE SET text=excluded.text", m.group(1), f.get("text", "").strip()[:8000])
             return "/agents"
+        m = re.match(r"^/agent/(\w+)/model$", u)
+        if m and m.group(1) in engine.AGENTS:
+            a, model = m.group(1), f.get("model", "")
+            if a == "build":  # choosing a model also chooses who builds
+                new = {"builder": "Claude" if is_claude(model) else "Antigravity", "model_build" if is_claude(model) else "model_build_agy": model}
+            else:
+                new = {model_key(s, a): model}
+            self.save_settings({k: check_setting(k, v) for k, v in new.items()})
+            return "/agents#" + a
         m = re.match(r"^/desk/(say|offer|warm|read|stop)$", u)
         if m:
             return self.converse(0, m.group(1), f, "/")
@@ -754,13 +816,7 @@ class Pages:
             return "/" if f.get("back") == "home" else "/builds"
         if u == "/settings":
             new = {k: check_setting(k, f[k]) for k in SETTINGS if k in f}
-            both = dict({k: setting(s, k) for k in SETTINGS}, **new)
-            if both["model_scan"] == both["model_critic"]:
-                raise Problem("The model that challenges ideas must differ from the one that finds them.")
-            if both["model_build_agy"] == both["model_review"]:
-                raise Problem("The Antigravity model that builds must differ from the one that reviews.")
-            for k, v in new.items():
-                s.set("set:" + k, v)
+            self.save_settings(new)
             return "/settings"
         if u == "/pause":
             s.set("paused", "1" if f.get("on") == "1" else "")

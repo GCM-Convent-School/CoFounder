@@ -28,14 +28,18 @@ SETTINGS = {
     "model_retro": ("gemini-helium-medium", "model", None, None, "Model that writes lessons"),
     "model_review": ("gemini-helium-high", "model", None, None, "Model that reviews builds"),
     "model_explain": ("gemini-helium-medium", "model", None, None, "Model that puts ideas in plain words"),
-    "model_talk": ("gemini-helium-low", "model", None, None, "Model that talks with you (a low one answers fastest)"),
+    "model_talk": ("gemini-helium-low", "either", None, None, "Partner: talks an idea through with you"),
+    "model_desk": ("gemini-helium-low", "either", None, None, "Chief of staff: answers on the home page"),
     "model_build_agy": ("gemini-4-hydrogen-high", "model", None, None, "Antigravity model that builds (must differ from the reviewer)"),
-    "model_build": ("opus", "model", None, None, "Claude model that builds"),
+    "model_build": ("opus", "claude", None, None, "Claude model that builds"),
     "pending_first": ("Yes", "yesno", None, None, "Finish pending work before looking for new ideas"),
     "open_by_itself": ("Yes", "yesno", None, None, "Open the dashboard when I come back and something new is waiting (once a day at most)"),
     "updesk_project": ("", "text", None, None, "UpDesk project for the weekly report"),
 }
 BUILDERS = ("Antigravity", "Claude")
+CLAUDE_MODELS = [["opus", "Claude Opus"], ["sonnet", "Claude Sonnet"], ["haiku", "Claude Haiku"], ["fable", "Claude Fable"]]  # always the newest of each
+# Used until the real list has been read from `agy models`.
+AGY_MODELS = [["gemini-%s-%s" % (k, x.lower()), "Gemini %s (%s)" % (n, x)] for k, n in (("helium", "Helium"), ("4-hydrogen", "Hydrogen")) for x in ("High", "Medium", "Low")]
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 OWNERS = ["modidiviyansh", "GCM-Convent-School"]
 ME = "modidiviyansh"
@@ -83,6 +87,10 @@ def setting(store, name):
     return default if v == "" else int(v) if kind == "int" else v
 
 
+def is_claude(model):
+    return model.startswith("claude-") or model in [m for m, _ in CLAUDE_MODELS]
+
+
 def check_setting(name, value):
     """The cleaned value, or ValueError with a sentence for the person."""
     default, kind, low, high, label = SETTINGS[name]
@@ -97,8 +105,10 @@ def check_setting(name, value):
         raise ValueError("%s: choose Yes or No." % label)
     if kind == "builder" and value not in BUILDERS:
         raise ValueError("%s: choose Antigravity or Claude." % label)
-    if kind == "model" and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,80}$", value):
+    if kind in ("model", "claude", "either") and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,80}$", value):
         raise ValueError("%s: use the model's name, without spaces." % label)
+    if kind == "model" and is_claude(value) or kind == "claude" and not is_claude(value):
+        raise ValueError("%s: choose %s model." % (label, "a Claude" if kind == "claude" else "an Antigravity"))
     if kind == "text" and (len(value) > 100 or "\n" in value):
         raise ValueError("%s: too long." % label)
     return value

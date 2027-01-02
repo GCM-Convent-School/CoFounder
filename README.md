@@ -1,6 +1,6 @@
 # CoFounder
 
-Runs in the background on this Mac, reviews your software projects and brings at most 3 improvements per project each week. Antigravity (`agy`) thinks. Antigravity or Claude Code, whichever you choose, writes only what you accept. Nothing is ever pushed, merged or deployed.
+Runs in the background on this Mac, reviews your software projects and brings at most 3 improvements per project each week. Antigravity (`agy`) thinks; the Partner and the Chief of staff, who talk with you, can run on Claude instead (Team page). Antigravity or Claude Code, whichever you choose, writes only what you accept. Nothing is ever pushed, merged or deployed.
 
 ## Every day
 

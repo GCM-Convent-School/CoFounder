@@ -30,8 +30,8 @@ AGENTS = {
     "scan": ("Antigravity", "Looks for improvements in one area at a time"),
     "critic": ("Antigravity", "Tries to kill each idea; only the best survive"),
     "explain": ("Antigravity", "Puts each idea in plain words: what you get, and the catch"),
-    "talk": ("Antigravity", "Talks an idea through with you, reading the code as it goes"),
-    "desk": ("Antigravity", "Your chief of staff: knows every project and what comes next"),
+    "talk": ("Antigravity or Claude", "Talks an idea through with you, reading the code as it goes"),
+    "desk": ("Antigravity or Claude", "Your chief of staff: knows every project and what comes next"),
     "retro": ("Antigravity", "Turns your decisions and the results into lessons"),
     "shared": ("Antigravity", "Finds lessons that hold for several projects"),
     "build": ("Antigravity or Claude", "Writes a change you accepted"),
@@ -194,6 +194,10 @@ def read_claude(store):
     if found:
         store.set("limits:claude", json.dumps(found))
         store.set("quota_at:claude", now().isoformat())
+    return claude_left(found)
+
+
+def claude_left(found):
     week = [left for name, left, _ in found if "week" in name]
     return min(week) if week else None
 
@@ -234,6 +238,15 @@ class Engine:
             self.block("agy", "Antigravity has %d%% of its week left and %d%% is kept for you, so no agent ran." % (left, low))
         self.store.set("blocked:agy", "")
         self.quota_at = now()
+
+    def need_claude(self):
+        """Stops the work when Claude is signed out or too little of its week is left."""
+        why, low = claude.signed_in(), setting(self.store, "claude_min_quota")
+        left = None if why else read_claude(self.store)
+        if left is not None and left < low:
+            why = "Claude has %d%% of its week left and %d%% is kept for you. Choose Antigravity for this, or lower the limit in Settings." % (left, low)
+        if why:
+            raise claude.SignIn(why)
 
     def block(self, who, why):
         self.store.set("blocked:" + who, why)
@@ -614,12 +627,7 @@ class Engine:
 
     def ready_to_write(self, i):
         if builder(self.store, i) == "Claude":
-            why, low = claude.signed_in(), setting(self.store, "claude_min_quota")
-            left = None if why else read_claude(self.store)
-            if left is not None and left < low:
-                why = "Claude has %d%% of its week left and %d%% is kept for you. Let Antigravity build, or lower the limit in Settings." % (left, low)
-            if why:
-                raise claude.SignIn(why)
+            self.need_claude()
         elif setting(self.store, "model_build_agy") == setting(self.store, "model_review"):
             raise agy.SignIn("The model that builds must differ from the one that reviews. Change one of them in Settings.")
         self.store.set("blocked:claude", "")

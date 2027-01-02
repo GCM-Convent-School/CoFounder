@@ -2,7 +2,7 @@
 import json, os, sys, time, unittest
 import base
 from base import idea, project, store
-import agy, github, live
+import agy, claude, github, live
 from conf import read
 
 SEEN = os.path.join(base.HOME, "seen.jsonl")
@@ -50,6 +50,36 @@ class Live(unittest.TestCase):
         self.assertLess(len(b["text"]), len(a["text"]) / 2)
         self.assertFalse(os.path.exists(os.path.join(self.hub.sessions[self.i].view, ".env")))
         self.assertEqual(self.s.working(), [])
+
+    def test_partner_and_chief_of_staff_can_each_run_on_claude(self):
+        saved = claude.chat_command, claude.signed_in, claude.limits, claude.environment
+        claude.environment = lambda: dict(os.environ)
+        used, left = [], [70]
+        claude.chat_command = lambda model: used.append(model) or [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_chat.py"), "claude"]
+        claude.signed_in, claude.limits = (lambda: ""), (lambda: [["Current week (all models)", left[0], ""]])
+        agy.weekly_quota = lambda: self.fail("Antigravity is not needed for this")
+        try:
+            self.s.set("set:model_talk", "opus"); self.s.set("set:model_desk", "sonnet")
+            m = self.ask("decide")
+            self.assertEqual((m["text"], json.loads(m["steps"]), m["offer"], m["note"]), ("It adds numbers.", ["Reading add.py"], "accept", "Only for phones."))
+            self.ask("again"); self.assertEqual(len({x["pid"] for x in self.seen()}), 1)
+            self.assertEqual(self.ask("What first?", key=0)["text"], "It adds numbers.")
+            self.assertEqual(used, ["opus", "sonnet"])
+            self.assertEqual({(r["engine"], r["model"], r["tokens"]) for r in self.s.rows("SELECT * FROM runs")}, {("claude", "opus", 7), ("claude", "sonnet", 7)})
+            self.assertIn("Usage limit reached", self.ask("limit")["text"])
+            left[0] = 5; self.s.set("limits:claude", "")
+            self.assertIn("5%", self.ask("hello")["text"])
+            self.s.set("set:model_talk", "gemini-helium-low"); agy.weekly_quota = lambda: 90
+            self.assertEqual(self.ask("hello")["text"], "It adds numbers.")  # switching back keeps the conversation
+            self.assertIn("decide", self.seen()[-1]["text"])
+        finally:
+            claude.chat_command, claude.signed_in, claude.limits, claude.environment = saved
+
+    def test_claude_talks_without_being_able_to_change_anything(self):
+        c = claude.chat_command("opus")
+        self.assertEqual(c[c.index("--tools") + 1], "Read,Glob,Grep,WebSearch")
+        self.assertEqual(c[c.index("--permission-mode") + 1], "default")
+        self.assertIn("--restricted", c); self.assertIn("--strict-mcp-config", c)
 
     def test_stop_keeps_what_was_written_and_the_next_question_works(self):
         self.ask("slow", wait=False)

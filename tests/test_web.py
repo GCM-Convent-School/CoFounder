@@ -142,6 +142,10 @@ class Web(unittest.TestCase):
     def test_you_choose_who_builds_and_see_what_each_has_left(self):
         self.s.set("limits:claude", json.dumps([["Current week <all>", 43, "Jan 4"]])); self.s.set("quota_at:claude", "2027-01-02T10:00:00")
         body = self.req("GET", "/settings")[1]
+        self.s.set("limits:agy", json.dumps([["Gemini Models Weekly", 77, "5 Jan"], ["Gemini Models Five Hour", 8, "14:12"]]))
+        home = self.req("GET", "/")[1]
+        for x in ('Week left: Antigravity <b>77%</b> · Claude <b>43%</b>', '<b class="big">77%</b>', '<b class="big">43%</b>', "Short limit: 8% left"): self.assertIn(x, home)
+        self.s.set("limits:agy", "")
         self.assertIn("43% left", body); self.assertIn("Current week &lt;all&gt;", body); self.assertIn("Not read yet", body)
         self.s.update(self.i, status="approved", decided="2020-01-01T00:00:00")
         self.assertIn("Switch to Claude", self.req("GET", "/idea/%d" % self.i)[1])
@@ -153,6 +157,17 @@ class Web(unittest.TestCase):
         self.assertEqual(self.req("POST", "/settings", {"model_build_agy": "same", "model_review": "same"})[0], 400)
         self.s.update(self.i, status="build_failed", build_note="ALREADY DONE: a.py")
         self.assertIn("This looks already done", self.req("GET", "/idea/%d" % self.i)[1])
+
+    def test_you_choose_the_model_of_each_agent(self):
+        use = lambda a, m: self.req("POST", "/agent/%s/model" % a, {"model": m})[0]
+        self.assertEqual((use("talk", "opus"), use("desk", "sonnet")), (303, 303))
+        self.assertEqual((web.setting(self.s, "model_talk"), web.setting(self.s, "model_desk")), ("opus", "sonnet"))
+        self.assertIn('<option value="opus" selected>Claude Opus', self.req("GET", "/agents")[1])
+        self.assertIn("Claude Sonnet, change", self.req("GET", "/")[1]); self.assertIn("Claude Opus, change", self.req("GET", "/idea/%d" % self.i)[1])
+        self.assertEqual((use("scan", "opus"), use("nobody", "opus"), use("critic", web.setting(self.s, "model_scan"))), (400, 404, 400))
+        use("build", "sonnet"); self.assertEqual((web.engine.builder(self.s), web.setting(self.s, "model_build")), ("Claude", "sonnet"))
+        use("build", "gemini-helium-low"); self.assertEqual((web.engine.builder(self.s), web.setting(self.s, "model_build_agy")), ("Antigravity", "gemini-helium-low"))
+        self.s.set("set:model_brain", "old-model"); self.assertIn('<option value="old-model" selected>', self.req("GET", "/settings")[1])
 
     def test_talking_leads_to_a_decision_only_when_you_press(self):
         i, hub, asked = self.i, web.live.HUB, []

@@ -65,6 +65,15 @@ def parse_limits(text):
     return out
 
 
+def models():
+    """[name, label] for every model Antigravity offers. Empty when the list cannot be read."""
+    try:
+        p = subprocess.run([binary(), "models"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    except (AgyError, subprocess.TimeoutExpired, OSError):
+        return []
+    return [list(m) for m in re.findall(r"(?m)^([a-z0-9][\w.\-]*)\t(.+?)\s*$", p.stdout)]
+
+
 limits = []  # every limit in the last reading, for the Settings page
 
 

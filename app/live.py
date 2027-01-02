@@ -1,4 +1,4 @@
-"""Conversations that stay open. Each keeps one Antigravity session warm, so a follow-up is answered in seconds,
+"""Conversations that stay open. Each keeps one Antigravity or Claude session warm, so a follow-up is answered in seconds,
 and everything it does is passed to the page while it happens. Lives inside the dashboard's own process."""
 import glob
 import json
@@ -10,10 +10,11 @@ import threading
 import time
 
 import agy
+import claude
 import engine
 import github
 import safe
-from conf import kill, path, setting
+from conf import is_claude, kill, path, setting
 from store import Job, Store
 
 IDLE, MOST, LIMIT = 600, 3, 240  # seconds a session may wait, sessions at once, seconds for one answer
@@ -38,17 +39,26 @@ def showable(text):
     return text[:len(text) - len(last)] if last and "BUTTON:".startswith(last.strip()) and last.strip() else text
 
 
+STOPS = (engine.Pause, agy.AgyError, claude.ClaudeError)  # each says in a sentence why there is no answer
+
+
+def model_for(st, key):
+    return setting(st, "model_talk" if key else "model_desk")
+
+
 class Session:
     def __init__(self, cwd, model, mark, view):
         self.cwd, self.mark, self.view, self.fresh, self.stopped, self.used, self.lock = cwd, mark, view, True, False, time.time(), threading.Lock()
-        self.proc = subprocess.Popen(agy.chat_command(model), cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        self.model, self.engine = model, "claude" if is_claude(model) else "agy"
+        cmd, env = (claude.chat_command(model), claude.environment()) if self.engine == "claude" else (agy.chat_command(model), None)
+        self.proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      text=True, errors="replace", bufsize=1, start_new_session=True)
 
     def alive(self):
         return self.proc.poll() is None
 
     def send(self, text):
-        self.proc.stdin.write(json.dumps({"event": "user", "message": {"role": "user", "content": text}}) + "\n")
+        self.proc.stdin.write(json.dumps({"type" if self.engine == "claude" else "event": "user", "message": {"role": "user", "content": text}}) + "\n")
         self.proc.stdin.flush()
 
     def events(self):
@@ -56,9 +66,12 @@ class Session:
         self.noise = ""
         for line in self.proc.stdout:
             try:
-                yield json.loads(line)
+                d = json.loads(line)
             except ValueError:
                 self.noise += line[:500]
+                continue
+            if isinstance(d, dict):
+                yield from claude.chat_events(d, self.cwd) if self.engine == "claude" else (d,)
 
     def close(self):
         kill(self.proc)
@@ -99,17 +112,17 @@ class Hub:
         with lock:
             i = st.idea(key) if key else None
             p = st.project(i["project"]) if i else None
-            old, model = self.sessions.get(key), setting(st, "model_talk")
+            old, model = self.sessions.get(key), model_for(st, key)
             if p and not p["send_ok"]:
                 self.close(key)
-                raise engine.Pause("%s is private. Allow its code to go to Antigravity on the Projects page first." % p["name"])
+                raise engine.Pause("%s is private. Allow its code to be read on the Projects page first." % p["name"])
             mark = json.dumps([model, i and i["branch"], i and i["build_note"]])
             if old and old.alive() and old.mark == mark:
                 old.used = time.time()
                 return old
             self.close(key)
             e = engine.Engine(st, forced=True)
-            self.quota(e, st)
+            self.quota(e, st, "claude" if is_claude(model) else "agy")
             for k in sorted((k for k in list(self.sessions) if not self.busy(k)), key=lambda k: self.sessions[k].used)[:max(0, len(self.sessions) - MOST + 1)]:
                 self.close(k)
             view = e.view(p, name="talk-%d" % key) if p else ""
@@ -117,21 +130,25 @@ class Hub:
             self.sessions[key] = Session(view or path("empty"), model, mark, view)
             return self.sessions[key]
 
-    def quota(self, e, st):
-        """Reading the quota takes eight seconds. When the last reading leaves plenty, the new one is made while you talk."""
-        left = st.get("quota")
-        if left.isdigit() and int(left) >= setting(st, "agy_min_quota") + 10 and st.get("quota_at") > engine.ago(seconds=6 * 3600):
-            if st.get("quota_at") < engine.ago(seconds=600) and not self.reading:
+    def quota(self, e, st, who):
+        """Reading the quota takes some seconds. When the last reading leaves plenty, the new one is made while you talk."""
+        if who == "claude":
+            left, at = engine.claude_left(json.loads(st.get("limits:claude") or "[]")), st.get("quota_at:claude")
+        else:
+            left, at = int(st.get("quota")) if st.get("quota").isdigit() else None, st.get("quota_at")
+        if left is not None and left >= setting(st, who + "_min_quota") + 10 and at > engine.ago(seconds=6 * 3600):
+            if at < engine.ago(seconds=600) and not self.reading:
                 self.reading = True
-                threading.Thread(target=self.read_quota, daemon=True).start()
+                threading.Thread(target=self.read_quota, args=(who,), daemon=True).start()
             return
-        e.need_agy(recent=600)
+        e.need_claude() if who == "claude" else e.need_agy(recent=600)
 
-    def read_quota(self):
+    def read_quota(self, who):
         st = Store(path("state.db"))
         try:
-            engine.Engine(st, forced=True).need_agy()
-        except (engine.Pause, agy.AgyError, OSError):
+            e = engine.Engine(st, forced=True)
+            e.need_claude() if who == "claude" else e.need_agy()
+        except STOPS + (OSError,):
             pass  # recorded; the next session stops on it
         finally:
             self.reading = False
@@ -165,7 +182,7 @@ class Hub:
                 s = self.session(key, st)
                 if read:
                     self.brief(s, key, st)
-            except (engine.Pause, agy.AgyError, OSError):
+            except STOPS + (OSError,):
                 pass  # said properly when a message is sent
             finally:
                 st.close()
@@ -193,7 +210,7 @@ class Hub:
                 timer.cancel()
             if not ok:
                 kill(s.proc)  # the question then gets a new session
-            st.log("talk", ok or s.stopped, i["project"] if i else "", "agy", "reading up", setting(st, "model_talk"), tokens, round(time.time() - start), "" if ok or s.stopped else "no answer")
+            st.log("talk", ok or s.stopped, i["project"] if i else "", s.engine, "reading up", s.model, tokens, round(time.time() - start), "" if ok or s.stopped else "no answer")
 
     # --- one question and its answer
     def say(self, key, text, st):
@@ -216,7 +233,7 @@ class Hub:
         t, st, job, new = self.turns[key], Store(path("state.db")), None, None
         try:
             i = st.idea(key) if key else None
-            job = Job(st, "talk", i["project"] if i else "", key, model=setting(st, "model_talk"))
+            job = Job(st, "talk", i["project"] if i else "", key, model=model_for(st, key))
             for attempt in (1, 2):
                 s = self.session(key, st)
                 with s.lock:  # still reading up? then it answers right after
@@ -226,7 +243,7 @@ class Hub:
                     break
                 self.close(key)  # a session that went stale gets one fresh start
             new = new or ("error", "No answer came back this time.", "", "")
-        except (engine.Pause, agy.AgyError) as x:
+        except STOPS as x:
             new = ("error", str(x), "", "")
         except Exception as x:
             engine.Engine(st).trouble("talk", x)
@@ -261,7 +278,7 @@ class Hub:
                     t["raw"] = t.get("raw", "") + u["text_delta"]
                     t["text"] = showable(t["raw"]).strip()
                     self.changed()
-                told = agy.step_text(u, s.cwd)
+                told = u.get("told") or agy.step_text(u, s.cwd)
                 if told:
                     t["raw"] = t["text"] = ""  # what it said before looking something up is not the answer
                     t["steps"].append(told)
@@ -276,7 +293,7 @@ class Hub:
         raw, t["raw"] = t.get("raw", ""), ""
         late = not done and time.time() - start >= LIMIT
         ok = bool(done and done.get("status") == "SUCCESS")
-        st.log("talk", ok or s.stopped, i["project"] if i else "", "agy", "", setting(st, "model_talk"), tokens, round(time.time() - start),
+        st.log("talk", ok or s.stopped, i["project"] if i else "", s.engine, "", s.model, tokens, round(time.time() - start),
                "" if ok or s.stopped else safe.scrub(str((done or {}).get("error") or noise or "no answer"))[:400])
         if s.stopped:
             self.close(key)
@@ -285,8 +302,13 @@ class Hub:
             shown, what, note = split_reply(raw or done.get("response", ""), can)
             return ("cofounder", shown or "Done.", what, note)
         self.close(key)
-        if agy.needs_person(noise + str((done or {}).get("error"))):
-            raise agy.SignIn(agy.needs_person(noise + str((done or {}).get("error"))))
+        why = noise + str((done or {}).get("error") or "")
+        if s.engine == "claude" and claude.signed_out(why):
+            raise claude.SignIn("Claude Code is signed out. Run claude auth login in Terminal.")
+        if s.engine == "claude" and done:
+            raise claude.ClaudeError("Claude could not answer: " + safe.scrub(why)[:300])
+        if s.engine == "agy" and agy.needs_person(why):
+            raise agy.SignIn(agy.needs_person(why))
         if late:
             return "error", "This took longer than four minutes, so it was stopped.", "", ""
         return None

@@ -1,4 +1,4 @@
-"""Runs Claude Code for the one job it has: writing a change the founder accepted, when Claude is the chosen builder."""
+"""Runs Claude Code: to write a change the founder accepted, and to talk with the founder when they chose Claude for that."""
 import json
 import os
 import re
@@ -11,6 +11,7 @@ import time
 from conf import PATH, kill
 
 TOOLS = "Read,Edit,Write,Glob,Grep"
+TALK_TOOLS = "Read,Glob,Grep,WebSearch"  # looks things up, changes nothing
 
 
 class ClaudeError(Exception):
@@ -29,6 +30,36 @@ def command(model):
     return [exe, "-p", "--restricted", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--tools", TOOLS,
             "--permission-mode", "acceptEdits", "--permission-prompts", "none", "--disable-slash-commands",
             "--no-session-persistence", "--model", model, "--output-format", "stream-json", "--verbose"]
+
+
+def chat_command(model):
+    """A session that stays open and takes one message per line. It can read its folder and search the web, nothing else."""
+    c = command(model)
+    c[c.index("--tools") + 1] = TALK_TOOLS
+    c[c.index("--permission-mode") + 1] = "default"
+    return c + ["--allowedTools", "WebSearch", "--input-format", "stream-json", "--include-partial-messages"]
+
+
+def signed_out(text):
+    return bool(re.search(r"(?i)authenticat|login|log in|sign in", text))
+
+
+def total(usage):
+    return sum((usage or {}).get(k) or 0 for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+
+
+def chat_events(d, cwd):
+    """One line from an open session, in the words Antigravity uses, so a conversation is followed the same way with both."""
+    if d.get("type") == "stream_event":
+        delta = (d.get("event") or {}).get("delta") or {}
+        if delta.get("type") == "text_delta":
+            yield {"step_update": {"text_delta": delta["text"]}}
+    elif d.get("type") == "result":
+        said = str(d.get("result") or "")
+        yield {"step_update": {"usage": {"total_tokens": total(d.get("usage"))}}}
+        yield {"event": "result", "result": {"status": "ERROR", "error": said or "failed"} if d.get("is_error") else {"status": "SUCCESS", "response": said}}
+    for told in step_text(d, cwd):
+        yield {"step_update": {"told": told}}
 
 
 def signed_in():
@@ -68,11 +99,14 @@ def environment():
 
 def step_text(d, cwd):
     """What Claude starts doing, in one line each."""
-    words = {"Read": "Reading", "Edit": "Changing", "Write": "Writing", "Glob": "Looking for", "Grep": "Searching for"}
+    words = {"Read": "Reading", "Edit": "Changing", "Write": "Writing", "Glob": "Looking for", "Grep": "Searching for", "WebSearch": "Searching the web for"}
     for c in (d.get("message") or {}).get("content") or [] if d.get("type") == "assistant" else []:
         if isinstance(c, dict) and c.get("type") == "tool_use":
             a = c.get("input") or {}
-            what = str(a.get("file_path") or a.get("pattern") or "")
+            if c.get("name") == "Grep" and re.search(r"[\\|()\[\]*+^$]", str(a.get("pattern"))):
+                yield "Searching the code"  # a search formula says nothing to a founder
+                continue
+            what = str(a.get("file_path") or a.get("pattern") or a.get("query") or "")
             yield "%s %s" % (words.get(c.get("name"), c.get("name")), what.replace(os.path.realpath(cwd), "").replace(cwd, "").lstrip("/")[:120])
 
 
@@ -112,9 +146,7 @@ def run(text, model, cwd, minutes=25, on_step=None):
         raise ClaudeError("no result (exit %s): %s" % (p.returncode, out[-400:].strip()))
     if res.get("is_error"):
         why = str(res.get("result", ""))[:400]
-        if re.search(r"(?i)authenticat|login|log in|sign in", why):
+        if signed_out(why):
             raise SignIn("Claude Code is signed out. Run claude auth login in Terminal.")
         raise ClaudeError(why or "failed")
-    u = res.get("usage") or {}
-    tokens = sum(u.get(k) or 0 for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
-    return str(res.get("result", "")), {"tokens": tokens, "secs": round(time.time() - start)}
+    return str(res.get("result", "")), {"tokens": total(res.get("usage")), "secs": round(time.time() - start)}
