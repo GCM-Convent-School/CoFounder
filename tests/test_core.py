@@ -137,9 +137,10 @@ class Core(unittest.TestCase):
             self.assertNotIn("{{", agy.prompt(a, division="a", focus="b", max_lines=5, offers="- none"))
 
     def test_settings_refuse_nonsense(self):
-        for k, v in (("agy_min_quota", "10"), ("builds_per_day", "11"), ("builder", "Cursor"), ("ideas_per_project", "4"), ("report_day", "Someday"), ("model_scan", "a b"), ("model_scan", "--x")):
+        for k, v in (("agy_min_quota", "96"), ("builds_per_day", "11"), ("builder", "Cursor"), ("ideas_per_project", "4"), ("report_day", "Someday"), ("model_scan", "a b"), ("model_scan", "--x")):
             self.assertRaises(ValueError, check_setting, k, v)
         self.assertEqual(check_setting("idle_minutes", " 15 "), 15)
+        self.assertEqual((check_setting("agy_min_quota", "0"), check_setting("claude_min_quota", "0")), (0, 0))
 
     def test_report_is_one_task_listing_every_project(self):
         project(self.s, "a"); project(self.s, "b")
