@@ -158,6 +158,36 @@ class Loop(unittest.TestCase):
         self.e.build(self.e.next_build())
         self.assertEqual(self.s.one("SELECT engine FROM runs WHERE job='build' ORDER BY id DESC")["engine"], "claude")
 
+    def test_complete_now_goes_first_in_the_order_pressed_past_the_days_limit(self):
+        a, b, c = [self.accepted("Job %s" % x)["id"] for x in "abc"]
+        self.edits, self.approve = [self.fix] * 3, [True] * 3
+        self.e.build(self.s.idea(a))
+        self.assertIsNone(self.e.next_build())  # the day is used up
+        engine.rush(self.s, c); engine.rush(self.s, b); engine.rush(self.s, c)
+        self.assertEqual(engine.rushed(self.s), [c, b])
+        self.e.build_rushed()
+        self.assertEqual([r["division"] for r in self.s.rows("SELECT division FROM runs WHERE job='build' ORDER BY id")], [str(a), str(c), str(b)])
+        self.assertEqual({self.s.idea(x)["status"] for x in (a, b, c)}, {"built"})
+        self.assertEqual(engine.rushed(self.s), [])
+
+    def test_stop_clears_everything_you_asked_to_complete(self):
+        a, b = [self.accepted("Job %s" % x)["id"] for x in "ab"]
+        engine.rush(self.s, a); engine.rush(self.s, b)
+        self.s.set("stop", "1")
+        self.assertRaises(engine.Pause, self.e.build_rushed)
+        self.assertEqual((engine.rushed(self.s), self.s.idea(a)["status"], self.prompts), ([], "approved", []))
+
+    def test_a_second_press_stands_in_line(self):
+        import cofounder, threading, time
+        told, first = [], threading.Event()
+
+        def slow():
+            first.set(); time.sleep(.5); told.append("first")
+        t = threading.Thread(target=cofounder.locked, args=(slow,)); t.start(); first.wait(5)
+        self.assertIsNone(cofounder.locked(lambda: told.append("background"), quiet=True))
+        cofounder.locked(lambda: told.append("second"), wait=True); t.join()
+        self.assertEqual(told, ["first", "second"])
+
     def test_switching_halfway_carries_on_with_the_same_files(self):
         """One engine starts, its work fails a check, the other finishes it."""
         self.strict, sense.main_checks = True, lambda p: {}

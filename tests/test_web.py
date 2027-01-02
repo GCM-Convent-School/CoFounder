@@ -11,6 +11,8 @@ class Web(unittest.TestCase):
     @classmethod
     def setUpClass(c):
         store().close()
+        web.start = lambda *a: c.started.append(a)
+        c.started = []
         web.refresh = lambda s: None  # tests never ask the real engines
         c.srv = web.http.server.ThreadingHTTPServer(("127.0.0.1", PORT), web.Handler)
         threading.Thread(target=c.srv.serve_forever, daemon=True).start()
@@ -112,6 +114,31 @@ class Web(unittest.TestCase):
         body = self.req("GET", r.headers["Location"])[1]
         self.assertIn("after 1 other.", body); self.assertIn("Antigravity builds “Older decision”", body); self.assertIn("1 more after it", body)
 
+    def test_every_task_has_one_button_that_completes_it(self):
+        s, i, press = self.s, self.i, lambda: self.req("POST", "/idea/%d/complete" % self.i, {})[0]
+        del self.started[:]
+        see = lambda: self.req("GET", "/")[1]
+        self.assertIn("Accept and complete now", see())
+        self.assertEqual(press(), 303)
+        self.assertEqual((s.idea(i)["status"], web.engine.rushed(s), self.started), ("approved", [i], [("rush",)]))
+        self.assertNotIn(">Complete now<", see()); self.assertIn("starts as soon as", see())
+        self.assertEqual(press(), 400)  # a second press changes nothing
+        s.set("rush:%d" % i, "")
+        self.assertIn(">Complete now<", see())
+        s.set("doing", "Building #%d x: write" % i); self.assertEqual(press(), 400); s.set("doing", "")
+        s.update(i, status="build_failed", build_note="Stopped"); self.assertIn("Try again now", see()); press(); self.assertEqual(s.idea(i)["status"], "approved"); s.set("rush:%d" % i, "")
+        s.update(i, status="build_failed", build_note="ALREADY DONE: a.py"); self.assertIn("Yes, it is done", see()); press(); self.assertEqual(s.idea(i)["status"], "shipped")
+        s.update(i, status="built", build_note="", found="[]"); self.assertEqual(press(), 400)  # a finished build needs your eyes, not a button
+        s.update(i, found='["a", "b"]'); self.assertIn("Fix all 2 now", see())
+        s.update(i, kind="people", status="proposed", found="[]"); self.assertIn("Accept, we will do it", see()); press(); self.assertEqual((s.idea(i)["status"], web.engine.rushed(s)), ("approved", []))
+        s.update(i, kind="people", status="approved", found="[]", steps='[{"text": "Call", "done": false}]'); self.assertIn("Mark as complete", see()); press()
+        self.assertEqual((s.idea(i)["status"], json.loads(s.idea(i)["steps"])[0]["done"]), ("shipped", True))
+        s.update(i, kind="code", status="approved"); j = s.add_idea("demo", "x", idea("Other")); s.update(j, status="approved")
+        self.assertIn("Complete all 2 now", see()); self.req("POST", "/complete-all", {})
+        self.assertEqual(sorted(web.engine.rushed(s)), [i, j])
+        s.write("DELETE FROM kv"); s.update(i, status="proposed"); self.req("POST", "/idea/%d/decide" % i, {"do": "now", "note": "small"})
+        self.assertEqual((s.idea(i)["reason"], web.engine.rushed(s)), ("small", [i]))
+
     def test_you_choose_who_builds_and_see_what_each_has_left(self):
         self.s.set("limits:claude", json.dumps([["Current week <all>", 43, "Jan 4"]])); self.s.set("quota_at:claude", "2027-01-02T10:00:00")
         body = self.req("GET", "/settings")[1]
@@ -159,7 +186,7 @@ class Web(unittest.TestCase):
             self.assertEqual(press("accept %d" % self.i, "Small"), 303)
             self.assertEqual((self.s.idea(self.i)["status"], self.s.idea(self.i)["reason"]), ("approved", "Small"))
             self.assertEqual((press("build %d" % self.i), press("review demo"), press("review nowhere"), press("accept 999", "x")), (303, 303, 400, 400))
-            self.assertEqual(started, [("build", str(self.i)), ("review", "demo")])
+            self.assertEqual(started, [("rush",), ("review", "demo")])
         finally:
             web.start = real
 

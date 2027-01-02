@@ -126,8 +126,8 @@ def desk_offers(store):
         for k, v in offers(i).items():
             if k != "remember":
                 out["%s %d" % (k, i["id"])] = ("%s: %s" % (v[0], what), v[1])
-        if i["id"] in queue and not i["build"]:
-            out["build %d" % i["id"]] = ("Build now: %s" % what, "starts building this accepted idea now, within the day's limit")
+        if i["id"] in queue and json.loads(i["build"] or "{}").get("phase", "prepare") == "prepare":
+            out["build %d" % i["id"]] = ("Complete now: %s" % what, "starts building this accepted idea now, or right after the work under way; the day's limit does not hold it back")
     for p in store.projects():
         if p["enabled"] and p["send_ok"]:
             out["review " + p["slug"]] = ("Review %s now" % p["name"], "sends the agents through this project now; takes 5 to 10 minutes and part of the weekly quota")
@@ -170,6 +170,17 @@ def on_hold(store):
     left = ((count(build_queue(store)), "to build"), (count(store.ideas("built", "build_failed")), "for you to check"), (count(store.ideas("proposed")), "for you to decide"))
     left = ", ".join("%d %s" % x for x in left if x[0])
     return "Finishing pending work before new ideas: " + left if left else ""
+
+
+def rush(store, n):
+    """Complete now: you pressed it, so it goes first and the day's limit does not apply. Quotas still do."""
+    if not store.get("rush:%d" % n):
+        store.set("rush:%d" % n, datetime.datetime.now().isoformat())
+
+
+def rushed(store):
+    """What you asked to complete now, in the order you pressed."""
+    return [int(r["k"][5:]) for r in store.rows("SELECT k FROM kv WHERE k LIKE 'rush:%' AND v!='' ORDER BY v")]
 
 
 def builder(store, i=None):
@@ -514,6 +525,19 @@ class Engine:
             if self.may_build(i):
                 return i
         return None
+
+    def build_rushed(self):
+        """Builds everything you asked for, one after another, also what you press meanwhile. Stop, or an empty quota, clears the line."""
+        try:
+            while rushed(self.store):
+                i = self.store.idea(rushed(self.store)[0])
+                self.store.set("rush:%d" % i["id"], "")
+                if i["status"] == "approved" and i["kind"] == "code" and self.store.project(i["project"])["send_ok"]:
+                    self.build(i)
+        except Pause:
+            for n in rushed(self.store):
+                self.store.set("rush:%d" % n, "")
+            raise
 
     def may_build(self, i):
         """Work already under way may finish. Anything that starts a builder anew counts against the day's limit."""

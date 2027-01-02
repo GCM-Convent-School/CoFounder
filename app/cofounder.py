@@ -5,7 +5,7 @@
   cofounder status          what it is doing, or why it waits
   cofounder pause | resume  stop or restart background work
   cofounder review NAME     review one project now, without waiting for the Mac to be idle
-  cofounder build N         build accepted idea N now
+  cofounder build N         build accepted idea N now, or right after the work under way
   cofounder explain         put waiting ideas that lack it into plain words
   cofounder report          write this week's report now; it is not posted
   cofounder updesk-login    connect UpDesk for the weekly report
@@ -23,11 +23,11 @@ from conf import now, path, setting
 from store import Store
 
 
-def locked(fn, quiet=False):
-    """One job at a time. While it works, the Mac does not fall asleep under it."""
+def locked(fn, quiet=False, wait=False):
+    """One job at a time. wait: stand in line behind the work under way. While it works, the Mac does not fall asleep under it."""
     with open(path("lock"), "w") as f:
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except OSError:
             return None if quiet else sys.exit("CoFounder is already working. Try again when it has finished.")
         s = Store(path("state.db"))
@@ -68,6 +68,9 @@ def main(argv):
             store.set("news", "")
             import web
             subprocess.run(["/usr/bin/open", web.ticket()])
+        if engine.rushed(store):  # pressed in the dashboard, and the Mac restarted before it was done
+            e = engine.Engine(store, forced=True)
+            return locked(lambda: now_please(e, e.build_rushed), quiet=True)
         if engine.why_wait(store):
             return None
         locked(engine.Engine(store).wake, quiet=True)
@@ -96,10 +99,12 @@ def main(argv):
             sys.exit("Only an accepted code idea can be built.")
         if not store.project(i["project"])["send_ok"]:
             sys.exit("This project is private. Allow its code to go to Antigravity in the dashboard first.")
+        engine.rush(store, i["id"])
         e = engine.Engine(store, forced=True)
-        if not e.may_build(i):
-            sys.exit("Today's builds are used up. This one is next in line. You can raise the limit in Settings.")
-        locked(lambda: now_please(e, lambda: e.build(i)))
+        locked(lambda: now_please(e, e.build_rushed), wait=True)
+    elif cmd == "rush":  # the dashboard calls this after Complete now
+        e = engine.Engine(store, forced=True)
+        locked(lambda: now_please(e, e.build_rushed), wait=True)
     elif cmd == "explain":
         e = engine.Engine(store, forced=True)
         locked(lambda: now_please(e, lambda: [e.do_explain(p) for p in store.projects() if p["send_ok"]]))

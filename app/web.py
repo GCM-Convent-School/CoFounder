@@ -166,16 +166,16 @@ class Pages:
         q = engine.build_queue(self.s)
         hold = engine.on_hold(self.s)
         nxt = [] if hold else engine.due(self.s)
-        acts = (self.button("/idea/%d/build" % q[0]["id"], "Build it now", True, back="home") + self.button("/idea/%d/builder" % q[0]["id"], "Let %s build it" % other(engine.builder(self.s, q[0])), to=other(engine.builder(self.s, q[0])), back="home") if q and engine.Engine(self.s).may_build(q[0]) else "") + (self.button("/project/%s/review" % nxt[0], "Review %s now" % self.names[nxt[0]], back="home") if nxt else "")
+        acts = (self.complete(q[0], True) + (self.button("/complete-all", "Complete all %d now" % len(q)) if len(q) > 1 else "") + self.button("/idea/%d/builder" % q[0]["id"], "Let %s build it" % other(engine.builder(self.s, q[0])), to=other(engine.builder(self.s, q[0])), back="home") if q else "") + (self.button("/project/%s/review" % nxt[0], "Review %s now" % self.names[nxt[0]], back="home") if nxt else "")
         line = "Next for %s: %s." % (engine.builder(self.s, q[0]), q[0]["pitch"] or q[0]["title"]) if q else hold + "." if hold else "Next review: %s." % self.names[nxt[0]] if nxt else "Every project was reviewed this week."
         return '<div class="box"><b>The team is waiting</b><p>%s %s</p><div class="acts">%s</div></div>' % (e(line), e(why + "." if why else "It starts within two minutes."), acts)
 
     def flow(self):
         """Every piece of work, by how far it has come."""
         s, left = self.s, self.waiting()
-        task = lambda i, extra="": '<a class="task c%d" href="/idea/%d"><span class="dim">%s%s</span>%s</a>' % (self.hue(i["project"]), i["id"], e(self.names.get(i["project"], i["project"])), e(" · " + extra) if extra else "", e(i["pitch"] or i["title"]))
+        task = lambda i, extra="": '<div class="task c%d"><a href="/idea/%d"><span class="dim">%s%s</span>%s</a>%s</div>' % (self.hue(i["project"]), i["id"], e(self.names.get(i["project"], i["project"])), e(" · " + extra) if extra else "", e(i["pitch"] or i["title"]), self.complete(i))
         props = [i for i in left if i["status"] == "proposed"]
-        going = [(i, "building: " + json.loads(i["build"]).get("phase", "starting") if i["build"] else engine.builder(s, i) + (", next in line" if n == 0 else ", number %d" % (n + 1))) for n, i in enumerate(engine.build_queue(s))]
+        going = [(i, self.where(i, n)) for n, i in enumerate(engine.build_queue(s))]
         for i in s.ideas("approved"):
             if i["kind"] == "people":
                 st = json.loads(i["steps"])
@@ -185,9 +185,46 @@ class Pages:
         stages = (("Decide", [(i, "") for i in props], "Nothing to decide"), ("In progress", going, "Nothing accepted yet"), ("Ready for you to check", check, "No finished builds"), ("Live and measured", live, "Results appear 14 days after something goes live"))
         out = []
         for name, rows, none in stages:
-            more = '<a class="dim" href="/%s">%d more</a>' % ("decide" if name == "Decide" else "builds", len(rows) - 4) if len(rows) > 4 else ""
-            out.append('<section class="stage"><h3>%s<span>%d</span></h3>%s%s</section>' % (name, len(rows), "".join(task(*x) for x in rows[:4]) or '<div class="none">%s</div>' % none, more))
+            more = '<a class="dim" href="/%s">%d more</a>' % ("decide" if name == "Decide" else "builds", len(rows) - 8) if len(rows) > 8 else ""
+            out.append('<section class="stage"><h3>%s<span>%d</span></h3>%s%s</section>' % (name, len(rows), "".join(task(*x) for x in rows[:8]) or '<div class="none">%s</div>' % none, more))
         return "".join(out)
+
+    def building(self, i):
+        return self.s.get("doing").startswith("Building #%d " % i["id"])
+
+    def where(self, i, n):
+        """Where an accepted idea stands: being built, pressed and waiting, or its place in the queue."""
+        if self.building(i):
+            return "building: " + json.loads(i["build"] or "{}").get("phase", "starting")
+        return "starts as soon as the builder is free" if i["id"] in engine.rushed(self.s) else engine.builder(self.s, i) + (", next in line" if n == 0 else ", number %d" % (n + 1))
+
+    def complete(self, i, main=False):
+        """The one button that finishes this task, or nothing when it is already on its way or needs your eyes first."""
+        st, code, found = i["status"], i["kind"] == "code", len(json.loads(i["found"]))
+        if self.building(i) or i["id"] in engine.rushed(self.s) or not code and st not in ("approved", "proposed") or not (self.s.project(i["project"]) or {}).get("send_ok"):
+            return ""
+        label = {"proposed": "Accept and complete now" if code else "Accept, we will do it", "approved": "Complete now" if code else "Mark as complete", "built": "Fix all %d now" % found if found else "",
+                 "build_failed": "Yes, it is done" if done_before(i) else "Try again now"}.get(st)
+        return self.button("/idea/%d/complete" % i["id"], label, main) if label else ""
+
+    def finish(self, i):
+        s, n = self.s, i["id"]
+        if not self.complete(i):
+            raise Problem("This one is already on its way, or has moved on.")
+        if i["kind"] == "people" and i["status"] == "proposed":  # people do the work: accepting gives them the checklist
+            self.change_idea(i, "decide", {"do": "accept", "note": i["reason"]})
+            return "/"
+        if i["kind"] == "people" or done_before(i):
+            s.update(n, steps=json.dumps([dict(x, done=True) for x in json.loads(i["steps"])]))
+            engine.Engine(s).ship(i)
+            return "/"
+        if i["status"] in ("proposed", "build_failed"):
+            self.change_idea(i, "decide", {"do": "accept", "note": i["reason"]})
+        elif i["status"] == "built" and not engine.Engine(s).fix(i, list(range(len(json.loads(i["found"]))))):
+            raise Problem("This idea has moved on.")
+        engine.rush(s, n)
+        start("rush")
+        return "/"
 
     def hue(self, slug):
         """Each project keeps one colour everywhere."""
@@ -327,9 +364,9 @@ class Pages:
         yes = "Yes, build it" if i["kind"] == "code" else "Yes, we will do this"
         why = "".join('<button name="do" value="no%d" formnovalidate>%s</button>' % (n, e(x)) for n, x in enumerate(REASONS))
         ask = ('<label for="note">Your remark (optional)</label><textarea id="note" name="note" maxlength="4000" placeholder="%s">%s</textarea>'
-               '<div class="acts"><button class="main" name="do" value="accept">%s</button><button name="do" value="later">Tomorrow</button></div>'
+               '<div class="acts"><button class="main" name="do" value="accept">%s</button>%s<button name="do" value="later">Tomorrow</button></div>'
                '<details><summary>No, because…</summary><div class="why">%s</div></details>') % (
-                   "What to change, what to watch out for" if i["kind"] == "code" else "Who does it, by when", e(i["reason"]), yes, why)
+                   "What to change, what to watch out for" if i["kind"] == "code" else "Who does it, by when", e(i["reason"]), yes, '<button name="do" value="now">Yes, and complete it now</button>' if i["kind"] == "code" else "", why)
         return '<article class="card">%s<h1>%s</h1>%s%s<div class="acts talkto"><a class="btn" href="#chat">Talk it over first</a></div>%s<details><summary>Technical details</summary><p class="dim">#%d %s</p>%s%s</details></article>' % (
             self.water(i), e(i["pitch"] or i["title"]), self.plain(i), self.facts(i),
             self.form("/idea/%d/decide" % i["id"], ask),
@@ -424,7 +461,7 @@ class Pages:
         code = [i for i in s.ideas("approved") if i["kind"] == "code"]
         if code:
             b.append("<h2>Accepted, waiting to be built</h2>")
-            b += ['<div class="row"><div>%s</div>%s</div>' % (self.head(i), "" if i["build"] else self.button("/idea/%d/build" % i["id"], "Build now")) for i in code]
+            b += ['<div class="row"><div>%s</div>%s</div>' % (self.head(i), self.complete(i)) for i in code]
         old = [i for i in reversed(s.rows("SELECT * FROM ideas WHERE status IN ('rejected','expired','killed','parked') ORDER BY id"))][:60]
         if old:
             b.append("<h2>Earlier</h2><details><summary>Rejected, expired and killed (%d)</summary>%s</details>" % (
@@ -448,8 +485,8 @@ class Pages:
             b.append("<h2>Checklist</h2>" + self.checklist(i))
         if st in ("approved", "build_failed") and i["kind"] == "code":
             b.append(self.decide(i, "Save notes" if st == "approved" else "Try again with these notes"))
-            if st == "approved" and not i["build"]:
-                b.append('<div class="acts">%s</div>' % self.button("/idea/%d/build" % i["id"], "Build now"))
+        if st != "proposed" and self.complete(i) and not done_before(i):
+            b.append('<div class="acts">%s</div>' % self.complete(i, True))
         if st in ("approved", "built", "build_failed") and i["kind"] == "code":
             who = engine.builder(self.s, i)
             b.append('<div class="row"><div>%s %s</div>%s</div>' % (who, "builds this" if st == "approved" else "makes any further change", self.button("/idea/%d/builder" % i["id"], "Switch to " + other(who), to=other(who))))
@@ -548,16 +585,17 @@ class Pages:
     def builds(self):
         s, b = self.s, ["<h1>Builds and results</h1>"]
         used = engine.Engine.builds_today(self)
-        b.append('<p class="dim">%d of %d builds used today. <a href="/settings">Change the limit</a></p>' % (used, setting(s, "builds_per_day")) + self.switch())
-        now_ = [i for i in s.ideas("approved") if i["build"]]
-        for title, rows, none in (("Being built", now_, ""), ("Ready for you to review", s.ideas("built"), "No builds are ready."), ("Could not be built", s.ideas("build_failed"), ""),
+        b.append('<p class="dim">%d of %d builds used today. <a href="/settings">Change the limit</a>. Complete now is never held back by it.</p>' % (used, setting(s, "builds_per_day")) + self.switch())
+        now_ = engine.build_queue(s)
+        places = {i["id"]: self.where(i, n) for n, i in enumerate(now_)}
+        for title, rows, none in (("To build", now_, ""), ("Ready for you to review", s.ideas("built"), "No builds are ready."), ("Could not be built", s.ideas("build_failed"), ""),
                                   ("Shipped, being measured", s.ideas("shipped"), ""), ("Results", s.ideas("measured"), "No results yet. Shipped ideas are measured after 14 days.")):
             if rows or none:
                 b.append("<h2>%s</h2>" % title)
             for i in rows:
-                extra = i["outcome"] or ("live since %s" % day(i["shipped"]) if i["shipped"] else "step: %s" % json.loads(i["build"]).get("phase", "starting") if i["build"] else "")
+                extra = i["outcome"] or ("live since %s" % day(i["shipped"]) if i["shipped"] else places.get(i["id"], ""))
                 mood = "good" if extra.startswith("better") else "bad" if extra.startswith("worse") else "dim"
-                b.append('<div class="row"><div>%s<span class="%s">%s</span></div></div>' % (self.head(i), mood, e(extra)))
+                b.append('<div class="row"><div>%s<span class="%s">%s</span></div>%s</div>' % (self.head(i), mood, e(extra), self.complete(i)))
             if not rows and none:
                 b.append("<p>%s</p>" % none)
         return self.page("Builds", "/builds", "".join(b))
@@ -670,7 +708,7 @@ class Pages:
     # --- changes. Each returns the page to show next.
     def post(self, u, f):
         s = self.s
-        m = re.match(r"^/idea/(\d{1,9})/(decide|tick|shipped|build|builder|fix|later|undo|say|offer|warm|read|stop)$", u)
+        m = re.match(r"^/idea/(\d{1,9})/(decide|tick|shipped|build|builder|complete|fix|later|undo|say|offer|warm|read|stop)$", u)
         if m:
             i = s.idea(int(m.group(1)))
             if not i:
@@ -690,6 +728,12 @@ class Pages:
         m = re.match(r"^/desk/(say|offer|warm|read|stop)$", u)
         if m:
             return self.converse(0, m.group(1), f, "/")
+        if u == "/complete-all":
+            for i in engine.build_queue(s):
+                if self.complete(i):
+                    engine.rush(s, i["id"])
+            start("rush")
+            return "/"
         if u == "/stop":
             s.set("stop", "1")
             return "/"
@@ -741,7 +785,7 @@ class Pages:
                 if not note:
                     raise Problem("Say why in a few words. That reason is what CoFounder learns from.")
                 ok = s.move(i["id"], ("proposed", "approved", "built", "build_failed"), status="rejected", reason=note, decided=now().isoformat(), build="")
-            elif f.get("do") == "accept":
+            elif f.get("do") in ("accept", "now"):
                 steps = i["steps"]
                 if i["kind"] == "people" and json.loads(steps) == []:
                     steps = json.dumps([{"text": x.strip(), "done": False} for x in re.split(r"(?<=[.;])\s+|\n+", i["sharper"] or i["proposal"]) if x.strip()][:10])
@@ -750,6 +794,10 @@ class Pages:
                 raise Problem("Choose Accept or Reject.")
             if not ok:
                 raise Problem("This idea has moved on: it is now “%s”." % STATUS[s.idea(i["id"])["status"]].lower())
+            if f.get("do") == "now" and i["kind"] == "code":
+                engine.rush(s, i["id"])
+                start("rush")
+                return "/"
             return "/decide?did=%d" % i["id"] if i["status"] == "proposed" else here
         if what in ("say", "offer", "warm", "read", "stop"):
             return self.converse(i["id"], what, f, here)
@@ -773,6 +821,8 @@ class Pages:
                 raise Problem("Only an accepted idea can be marked as live.")
             engine.Engine(s).ship(i)
             return here
+        if what == "complete":
+            return self.finish(i)
         if what == "builder":
             s.set("builder:%d" % i["id"], check_setting("builder", f.get("to", "")))
             return "/" if f.get("back") == "home" else here
@@ -787,9 +837,8 @@ class Pages:
             return "/builds"
         if i["status"] != "approved" or i["kind"] != "code":
             raise Problem("Only an accepted code idea can be built.")
-        if not engine.Engine(s).may_build(i):
-            raise Problem("Today's builds are used up. This one is next in line. You can raise the limit in Settings.")
-        start("build", str(i["id"]))
+        engine.rush(s, i["id"])
+        start("rush")
         return "/" if f.get("back") == "home" else "/builds"
 
     def remember(self, p, text):
