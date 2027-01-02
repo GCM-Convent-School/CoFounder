@@ -170,5 +170,5 @@ def run(text, model, cwd, schema, minutes=15, on_step=None, write=False):
     answer = res.get("structured_output")
     if res.get("status") != "SUCCESS" or not answer:
         denied = ", ".join(d.get("action", "?") for d in res.get("denied_actions") or [])
-        raise AgyError("empty answer (status %s%s)" % (res.get("status"), "; blocked: " + denied if denied else ""))
+        raise AgyError("empty answer (status %s%s%s)" % (res.get("status"), ": " + str(res["error"])[:300] if res.get("error") else "", "; blocked: " + denied if denied else ""))
     return answer, info

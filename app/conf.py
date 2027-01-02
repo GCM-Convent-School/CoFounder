@@ -58,6 +58,25 @@ def now():
     return datetime.datetime.now().replace(microsecond=0)
 
 
+def moment(text):
+    """'2 Jan, 14:12' and 'Jan 2 at 5:10pm', as the engines write them -> ISO time, or ''."""
+    t, here = text.strip(), now()
+    for f in ("%d %b, %H:%M", "%b %d at %I:%M%p", "%b %d at %I%p", "%b %d, %I:%M%p", "%b %d, %I%p"):
+        for year in (here.year, here.year + 1, here.year - 1):  # neither writes the year: take the one that is near
+            try:
+                d = datetime.datetime.strptime("%d %s" % (year, t), "%Y " + f)
+            except ValueError:
+                continue
+            if abs((d - here).days) < 180:
+                return d.isoformat()
+    return ""
+
+
+def clock(iso):
+    d = datetime.datetime.fromisoformat(iso)
+    return d.strftime("%H:%M" if d.date() == now().date() else "%-d %b, %H:%M")
+
+
 def ago(**kw):
     return (now() - datetime.timedelta(**kw)).isoformat()
 

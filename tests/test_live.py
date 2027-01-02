@@ -66,7 +66,7 @@ class Live(unittest.TestCase):
             self.assertEqual(self.ask("What first?", key=0)["text"], "It adds numbers.")
             self.assertEqual(used, ["opus", "sonnet"])
             self.assertEqual({(r["engine"], r["model"], r["tokens"]) for r in self.s.rows("SELECT * FROM runs")}, {("claude", "opus", 7), ("claude", "sonnet", 7)})
-            self.assertIn("Usage limit reached", self.ask("limit")["text"])
+            self.assertIn("limit is used up", self.ask("limit")["text"])
             left[0] = 5; self.s.set("limits:claude", "")
             self.assertIn("5%", self.ask("hello")["text"])
             self.s.set("set:model_talk", "gemini-helium-low"); agy.weekly_quota = lambda: 90

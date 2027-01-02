@@ -32,12 +32,15 @@ def command(model):
             "--no-session-persistence", "--model", model, "--output-format", "stream-json", "--verbose"]
 
 
-def chat_command(model):
-    """A session that stays open and takes one message per line. It can read its folder and search the web, nothing else."""
-    c = command(model)
+def reading(c):
     c[c.index("--tools") + 1] = TALK_TOOLS
     c[c.index("--permission-mode") + 1] = "default"
-    return c + ["--allowedTools", "WebSearch", "--input-format", "stream-json", "--include-partial-messages"]
+    return c + ["--allowedTools", "WebSearch"]
+
+
+def chat_command(model):
+    """A session that stays open and takes one message per line. It can read its folder and search the web, nothing else."""
+    return reading(command(model)) + ["--input-format", "stream-json", "--include-partial-messages"]
 
 
 def signed_out(text):
@@ -101,7 +104,7 @@ def step_text(d, cwd):
     """What Claude starts doing, in one line each."""
     words = {"Read": "Reading", "Edit": "Changing", "Write": "Writing", "Glob": "Looking for", "Grep": "Searching for", "WebSearch": "Searching the web for"}
     for c in (d.get("message") or {}).get("content") or [] if d.get("type") == "assistant" else []:
-        if isinstance(c, dict) and c.get("type") == "tool_use":
+        if isinstance(c, dict) and c.get("type") == "tool_use" and c.get("name") != "StructuredOutput":
             a = c.get("input") or {}
             if c.get("name") == "Grep" and re.search(r"[\\|()\[\]*+^$]", str(a.get("pattern"))):
                 yield "Searching the code"  # a search formula says nothing to a founder
@@ -110,9 +113,13 @@ def step_text(d, cwd):
             yield "%s %s" % (words.get(c.get("name"), c.get("name")), what.replace(os.path.realpath(cwd), "").replace(cwd, "").lstrip("/")[:120])
 
 
-def run(text, model, cwd, minutes=25, on_step=None):
+def run(text, model, cwd, minutes=25, on_step=None, schema=None):
+    """Writes code in cwd. With a schema it only reads, and the answer follows the schema."""
+    cmd = command(model)
+    if schema:
+        cmd = reading(cmd) + ["--json-schema", json.dumps(schema)]
     start, res, out = time.time(), None, ""
-    p = subprocess.Popen(command(model), cwd=cwd, env=environment(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    p = subprocess.Popen(cmd, cwd=cwd, env=environment(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
     timer = threading.Timer(minutes * 60, kill, [p])
     timer.start()
@@ -149,4 +156,6 @@ def run(text, model, cwd, minutes=25, on_step=None):
         if signed_out(why):
             raise SignIn("Claude Code is signed out. Run claude auth login in Terminal.")
         raise ClaudeError(why or "failed")
-    return str(res.get("result", "")), {"tokens": total(res.get("usage")), "secs": round(time.time() - start)}
+    if schema and not isinstance(res.get("structured_output"), dict):
+        raise ClaudeError("empty answer")
+    return res["structured_output"] if schema else str(res.get("result", "")), {"tokens": total(res.get("usage")), "secs": round(time.time() - start)}

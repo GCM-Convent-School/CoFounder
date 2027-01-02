@@ -169,6 +169,22 @@ class Web(unittest.TestCase):
         use("build", "gemini-helium-low"); self.assertEqual((web.engine.builder(self.s), web.setting(self.s, "model_build_agy")), ("Antigravity", "gemini-helium-low"))
         self.s.set("set:model_brain", "old-model"); self.assertIn('<option value="old-model" selected>', self.req("GET", "/settings")[1])
 
+    def test_a_used_up_limit_offers_another_model_or_a_time(self):
+        s, i = self.s, self.i
+        s.update(i, status="approved", decided="2020-01-01T00:00:00"); s.set("quota_at", web.now().isoformat())
+        s.set("limits:agy", json.dumps([["Gemini Five Hour", 0, (web.now() + web.datetime.timedelta(hours=1)).strftime("%-d %b, %H:%M")]]))
+        for page in ("/", "/idea/%d" % i):
+            body = self.req("GET", page)[1]
+            for x in ("short limit is used up until", "Use Claude Opus now", "Use Claude Sonnet now", "Continue at "): self.assertIn(x, body)
+            self.assertNotIn(">Complete now<", body)
+        self.req("POST", "/idea/%d/wait" % i, {"on": "1"}); self.assertTrue(s.get("resume:%d" % i)); self.assertIn("It continues by itself", self.req("GET", "/")[1])
+        self.assertEqual(self.req("POST", "/idea/%d/go" % i, {"model": "gemini-helium-low"})[0], 400)
+        self.req("POST", "/idea/%d/go" % i, {"model": "sonnet"})
+        self.assertEqual((web.engine.writer(s, s.idea(i)), s.get("resume:%d" % i), web.engine.rushed(s)), ("sonnet", "", [i]))
+        self.assertNotIn("used up until", self.req("GET", "/idea/%d" % i)[1].split('id="chat"')[0])
+        s.set("set:model_desk", "gemini-helium-low"); self.assertIn("Talk with Claude Opus", self.req("GET", "/")[1])
+        self.assertEqual(self.req("POST", "/agent/desk/model", {"model": "opus", "back": "/"})[0], 303); self.assertNotIn("Talk with Claude", self.req("GET", "/")[1])
+
     def test_talking_leads_to_a_decision_only_when_you_press(self):
         i, hub, asked = self.i, web.live.HUB, []
         real, hub.say = hub.say, lambda key, text, s: asked.append((key, text)) or True

@@ -122,7 +122,7 @@ class Hub:
                 return old
             self.close(key)
             e = engine.Engine(st, forced=True)
-            self.quota(e, st, "claude" if is_claude(model) else "agy")
+            self.quota(e, st, model)
             for k in sorted((k for k in list(self.sessions) if not self.busy(k)), key=lambda k: self.sessions[k].used)[:max(0, len(self.sessions) - MOST + 1)]:
                 self.close(k)
             view = e.view(p, name="talk-%d" % key) if p else ""
@@ -130,24 +130,25 @@ class Hub:
             self.sessions[key] = Session(view or path("empty"), model, mark, view)
             return self.sessions[key]
 
-    def quota(self, e, st, who):
+    def quota(self, e, st, model):
         """Reading the quota takes some seconds. When the last reading leaves plenty, the new one is made while you talk."""
+        who = "claude" if is_claude(model) else "agy"
         if who == "claude":
             left, at = engine.claude_left(json.loads(st.get("limits:claude") or "[]")), st.get("quota_at:claude")
         else:
             left, at = int(st.get("quota")) if st.get("quota").isdigit() else None, st.get("quota_at")
-        if left is not None and left >= setting(st, who + "_min_quota") + 10 and at > engine.ago(seconds=6 * 3600):
+        if left is not None and left >= setting(st, who + "_min_quota") + 10 and at > engine.ago(seconds=6 * 3600) and not engine.spent(st, model):
             if at < engine.ago(seconds=600) and not self.reading:
                 self.reading = True
-                threading.Thread(target=self.read_quota, args=(who,), daemon=True).start()
+                threading.Thread(target=self.read_quota, args=(who, model), daemon=True).start()
             return
-        e.need_claude() if who == "claude" else e.need_agy(recent=600)
+        e.need_claude(model) if who == "claude" else e.need_agy(recent=600)
 
-    def read_quota(self, who):
+    def read_quota(self, who, model):
         st = Store(path("state.db"))
         try:
             e = engine.Engine(st, forced=True)
-            e.need_claude() if who == "claude" else e.need_agy()
+            e.need_claude(model) if who == "claude" else e.need_agy()
         except STOPS + (OSError,):
             pass  # recorded; the next session stops on it
         finally:
@@ -305,6 +306,8 @@ class Hub:
         why = noise + str((done or {}).get("error") or "")
         if s.engine == "claude" and claude.signed_out(why):
             raise claude.SignIn("Claude Code is signed out. Run claude auth login in Terminal.")
+        if done:
+            e.ran_out(st, s.model, why)
         if s.engine == "claude" and done:
             raise claude.ClaudeError("Claude could not answer: " + safe.scrub(why)[:300])
         if s.engine == "agy" and agy.needs_person(why):

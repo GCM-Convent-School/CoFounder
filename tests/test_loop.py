@@ -1,6 +1,6 @@
 """The whole review and build loop with stand-in models and a tiny real project."""
-import json, os, unittest
-import base
+import datetime, json, os, unittest
+import base, conf
 from base import idea, project, store, verdict
 import agy, claude, checks, engine, github, sense
 from conf import ago, now, read, save
@@ -169,6 +169,44 @@ class Loop(unittest.TestCase):
         self.assertEqual([r["division"] for r in self.s.rows("SELECT division FROM runs WHERE job='build' ORDER BY id")], [str(a), str(c), str(b)])
         self.assertEqual({self.s.idea(x)["status"] for x in (a, b, c)}, {"built"})
         self.assertEqual(engine.rushed(self.s), [])
+
+    def test_a_used_up_limit_is_not_a_failure_and_you_choose_how_to_go_on(self):
+        later = (conf.now() + datetime.timedelta(hours=1)).strftime("%-d %b, %H:%M")
+        self.s.set("set:builder", "Antigravity")
+        a, b = [self.accepted("Job %s" % x)["id"] for x in "ab"]
+        real, n = agy.run, []
+
+        def runs_dry(*x, **k):
+            n.append(1); agy.limits[:] = [["Gemini Weekly", 90, ""], ["Gemini Five Hour", 0, later]]
+            raise agy.AgyError("empty answer (status ERROR)")
+        agy.run = runs_dry
+        try:
+            engine.rush(self.s, a); engine.rush(self.s, b)
+            self.e.build_rushed()
+            st = json.loads(self.s.idea(a)["build"])
+            self.assertEqual((st["tries"], st["phase"], len(n)), (0, "write", 1))  # b was not even tried
+            self.assertTrue(self.s.get("resume:%d" % a) and self.s.get("resume:%d" % b)); self.assertEqual(engine.rushed(self.s), [])
+            self.assertEqual([m for m, _ in engine.ways_on(self.s, self.s.idea(a))], ["opus", "sonnet"])
+            engine.resume(self.s); self.assertEqual(engine.rushed(self.s), [])  # not yet
+            used = []
+
+            def both(text, model, cwd, schema=None, **k):
+                used.append((model, bool(schema)))
+                if schema:
+                    return {"approve": True, "problems": []}, {"tokens": 1, "secs": 1}
+                self.fix(cwd)
+                return "Adds properly now.", {"tokens": 1, "secs": 1}
+            claude.run = both
+            engine.switch(self.s, self.s.idea(a), "opus"); engine.rush(self.s, a); self.e.quota_at = None
+            self.e.build_rushed()
+            self.assertEqual((self.s.idea(a)["status"], used), ("built", [("opus", False), ("sonnet", True)]))
+            self.assertEqual((self.s.get("model:%d" % a), engine.builder(self.s, self.s.idea(a))), ("", "Antigravity"))  # only for this build
+            agy.run, agy.limits[:] = real, [["Gemini Five Hour", 100, later]]
+            self.s.set("limits:agy", json.dumps(agy.limits)); self.s.set("resume:%d" % b, ago(minutes=3)); self.edits = [self.fix]
+            engine.resume(self.s); self.assertEqual(engine.rushed(self.s), [b])
+            self.e.build_rushed(); self.assertEqual(self.s.idea(b)["status"], "built")
+        finally:
+            agy.limits[:] = []
 
     def test_stop_clears_everything_you_asked_to_complete(self):
         a, b = [self.accepted("Job %s" % x)["id"] for x in "ab"]

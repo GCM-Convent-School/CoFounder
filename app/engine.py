@@ -16,7 +16,7 @@ import github
 import safe
 import sense
 import updesk
-from conf import (DAYS, EXPIRE_DAYS, HOME, MAX_CHANGED_LINES, MAX_WAITING, MEASURE_AFTER_DAYS, PORT, SCANS_PER_REVIEW, ago, now, path,
+from conf import (CLAUDE_MODELS, clock, is_claude, moment, DAYS, EXPIRE_DAYS, HOME, MAX_CHANGED_LINES, MAX_WAITING, MEASURE_AFTER_DAYS, PORT, SCANS_PER_REVIEW, ago, now, path,
                   plain_markdown, read, save, setting, sh)
 from store import ACCEPTED, Job, Store
 
@@ -65,6 +65,13 @@ def obj(**props):
 
 class Pause(Exception):
     """Not a failure: work stops here and carries on later."""
+
+
+class Spent(Pause):
+    """A limit is used up. until: when it is full again."""
+    def __init__(self, why, until):
+        super().__init__(why)
+        self.until = until
 
 
 # --- is this a good moment?
@@ -188,6 +195,66 @@ def builder(store, i=None):
     return (i and store.get("builder:%d" % i["id"])) or setting(store, "builder")
 
 
+def writer(store, i):
+    """The model that writes this idea's code: the one you switched to after a limit, else the one in Settings."""
+    return store.get("model:%d" % i["id"]) or setting(store, "model_build" if builder(store, i) == "Claude" else "model_build_agy")
+
+
+def second(model):
+    """A Claude model to review what another Claude model wrote."""
+    return "opus" if "sonnet" in model else "sonnet"
+
+
+def spent(store, model):
+    """(why, when it is full again) while a limit keeps this model from working, else None. From the last reading."""
+    who, name = ("claude", "Claude") if is_claude(model) else ("agy", "Antigravity")
+    at, out = store.get("quota_at:claude" if who == "claude" else "quota_at"), []
+    for limit, left, again in json.loads(store.get("limits:" + who) or "[]"):
+        week, only = "week" in limit.lower(), re.search(r"\((.+?)\)", limit)
+        if who == "claude" and only and "all" not in only.group(1).lower() and not any(m in model and m in only.group(1).lower() for m, _ in CLAUDE_MODELS):
+            continue  # this limit is about another Claude model
+        if left > 0 and not (week and left < setting(store, who + "_min_quota")):
+            continue
+        until = moment(again) or (datetime.datetime.fromisoformat(at) + datetime.timedelta(hours=1)).isoformat() if at else ""
+        if until > ago(minutes=2):  # the time has no seconds, so give it a moment
+            out.append((until, "%s has only the part of its week left that is kept for you" % name if left > 0 else "%s's %s limit is used up" % (name, "weekly" if week else "short")))
+    return (max(out)[1], max(out)[0]) if out else None
+
+
+def stuck(store, i):
+    """What keeps this accepted idea from being built now: (why, until), or None."""
+    w = writer(store, i)
+    by_claude = is_claude(w) and store.get("model:%d" % i["id"])  # after a switch Claude may review too
+    return spent(store, w) or (None if by_claude else spent(store, setting(store, "model_review")))
+
+
+def ways_on(store, i):
+    """[model, label] you can switch this idea to right now."""
+    w, out = writer(store, i), []
+    for m, label in CLAUDE_MODELS[:2]:
+        if not spent(store, m) and (m != w or not store.get("model:%d" % i["id"])):
+            out.append([m, label])
+    a = setting(store, "model_build_agy")
+    if is_claude(w) and not spent(store, a):
+        out.append([a, "Antigravity"])
+    return out
+
+
+def switch(store, i, model):
+    """This one idea goes on with another model. Settings stay as they are."""
+    store.set("builder:%d" % i["id"], "Claude" if is_claude(model) else "Antigravity")
+    store.set("model:%d" % i["id"], model)
+    store.set("resume:%d" % i["id"], "")
+
+
+def resume(store):
+    """Puts back in line what waited for a limit that is full again by now."""
+    for r in store.rows("SELECT k,v FROM kv WHERE k LIKE 'resume:%' AND v!=''"):
+        if r["v"] <= ago(minutes=2):
+            store.set(r["k"], "")
+            rush(store, int(r["k"][7:]))
+
+
 def read_claude(store):
     """Claude's weekly % left, or None when it cannot be read."""
     found = claude.limits()
@@ -234,12 +301,15 @@ class Engine:
         if left is None:
             self.block("agy", "Antigravity's quota could not be read, so no agent ran.")
         low = setting(self.store, "agy_min_quota")
+        held = spent(self.store, setting(self.store, "model_review"))
         if left < low:
-            self.block("agy", "Antigravity has %d%% of its week left and %d%% is kept for you, so no agent ran." % (left, low))
+            self.block("agy", "Antigravity has %d%% of its week left and %d%% is kept for you, so no agent ran." % (left, low), held[1] if held else "")
         self.store.set("blocked:agy", "")
+        if held:
+            raise Spent(*held)
         self.quota_at = now()
 
-    def need_claude(self):
+    def need_claude(self, model):
         """Stops the work when Claude is signed out or too little of its week is left."""
         why, low = claude.signed_in(), setting(self.store, "claude_min_quota")
         left = None if why else read_claude(self.store)
@@ -247,28 +317,56 @@ class Engine:
             why = "Claude has %d%% of its week left and %d%% is kept for you. Choose Antigravity for this, or lower the limit in Settings." % (left, low)
         if why:
             raise claude.SignIn(why)
+        held = spent(self.store, model) if left is not None else None
+        if held:
+            raise Spent(*held)
 
-    def block(self, who, why):
+    def ran_out(self, store, model, error):
+        """After a failed job: raises Spent when the real reason is a limit, so it is not counted as a failure."""
+        try:
+            if is_claude(model):
+                read_claude(store)
+            else:
+                left = agy.weekly_quota()
+                if left is not None and agy.limits:
+                    store.set("quota", left)
+                    store.set("limits:agy", json.dumps(agy.limits))
+                    store.set("quota_at", now().isoformat())
+        except agy.SignIn:
+            return
+        held = spent(store, model)
+        if not held and re.search(r"(?i)quota|exhausted|rate.?limit|(usage|session|weekly|your) limit|limit reached", str(error)):
+            # The reading does not show it yet. Noted as used up for an hour, or until the next reading.
+            who = "claude" if is_claude(model) else "agy"
+            store.set("limits:" + who, json.dumps(json.loads(store.get("limits:" + who) or "[]") + [["Short limit", 0, ""]]))
+            store.set("quota_at:claude" if who == "claude" else "quota_at", now().isoformat())
+            held = spent(store, model)
+        if held:
+            raise Spent(*held)
+
+    def block(self, who, why, until=""):
         self.store.set("blocked:" + who, why)
         self.store.set("blocked_until:" + who, (now() + datetime.timedelta(hours=1)).isoformat())
-        raise Pause(why)
+        raise Spent(why, until) if until else Pause(why)
 
-    def ask(self, agent, p, parts, schema, cwd, division="", minutes=15):
-        """One logged Antigravity job, retried once when the answer comes back empty or broken."""
+    def ask(self, agent, p, parts, schema, cwd, division="", minutes=15, model=""):
+        """One logged thinking job, retried once when the answer comes back empty or broken."""
         text = "\n\n".join(parts)
         for attempt in (1, 2):
             st = Store(path("state.db"))  # scans run in threads; sqlite connections do not cross them
-            model = setting(st, "model_" + ("retro" if agent == "shared" else agent))
+            model = model or setting(st, "model_" + ("retro" if agent == "shared" else agent))
+            eng, run = ("claude", claude.run) if is_claude(model) else ("agy", agy.run)
             start, job = now(), Job(st, agent, p["slug"] if p else "", division=division, model=model)
             try:
-                ans, info = agy.run(text, model, cwd, schema, minutes=minutes, on_step=job.step)
+                ans, info = run(text, model, cwd, schema=schema, minutes=minutes, on_step=job.step)
                 job.end(True)
-                st.log(agent, True, p["slug"] if p else "", "agy", division, model, info["tokens"], info["secs"])
+                st.log(agent, True, p["slug"] if p else "", eng, division, model, info["tokens"], info["secs"])
                 return ans
-            except agy.SignIn as e:
+            except (agy.SignIn, claude.SignIn) as e:
                 raise Pause(str(e))
-            except agy.AgyError as e:
-                st.log(agent, False, p["slug"] if p else "", "agy", division, model, secs=(now() - start).seconds, error=safe.scrub(str(e)))
+            except (agy.AgyError, claude.ClaudeError) as e:
+                st.log(agent, False, p["slug"] if p else "", eng, division, model, secs=(now() - start).seconds, error=safe.scrub(str(e)))
+                self.ran_out(st, model, e)
                 if attempt == 2:
                     raise
                 text += "\n\nYour previous attempt ended without an answer (%s). Do not repeat what caused it." % safe.scrub(str(e))
@@ -512,7 +610,7 @@ class Engine:
 
     def trouble(self, job, e, project=""):
         print("FAILED", project, job, "".join(traceback.format_exception(type(e), e, e.__traceback__)), file=sys.stderr, flush=True)
-        if not isinstance(e, agy.AgyError):  # those are logged where they happen
+        if not isinstance(e, (agy.AgyError, claude.ClaudeError)):  # those are logged where they happen
             self.store.log(job, False, project, error=safe.scrub(str(e)))
 
     def say(self, text):
@@ -533,7 +631,7 @@ class Engine:
     def next_build(self):
         for i in build_queue(self.store):
             state = json.loads(i["build"] or "{}")
-            if state.get("next_try", "") > now().isoformat():
+            if state.get("next_try", "") > now().isoformat() or stuck(self.store, i) or self.store.get("resume:%d" % i["id"]):
                 continue
             if self.may_build(i):
                 return i
@@ -546,7 +644,15 @@ class Engine:
                 i = self.store.idea(rushed(self.store)[0])
                 self.store.set("rush:%d" % i["id"], "")
                 if i["status"] == "approved" and i["kind"] == "code" and self.store.project(i["project"])["send_ok"]:
-                    self.build(i)
+                    try:
+                        held = stuck(self.store, i)
+                        if held:
+                            raise Spent(*held)
+                        self.build(i)
+                    except Spent as e:  # you asked for it, so it carries on by itself when the limit is full again
+                        self.store.set("resume:%d" % i["id"], e.until)
+                        print(now().isoformat(), "#%d waits until %s:" % (i["id"], e.until), e, flush=True)
+                        self.notify("%s. Choose: go on with another model, or it continues at %s" % (e, clock(e.until)))
         except Pause:
             for n in rushed(self.store):
                 self.store.set("rush:%d" % n, "")
@@ -578,13 +684,18 @@ class Engine:
                 self.say("Building #%d %s: %s" % (i["id"], i["title"], s["phase"]))
                 getattr(self, "build_" + s["phase"])(p, i, s, tree, copy, branch)
                 self.store.update(i["id"], build=json.dumps(s))
+        except Spent as e:
+            s["next_try"] = e.until
+            self.store.update(i["id"], build=json.dumps(s))
+            raise
         except Pause:
             raise
         except (claude.SignIn, agy.SignIn) as e:
             self.store.set("blocked:" + ("claude" if isinstance(e, claude.SignIn) else "agy"), str(e))
             s["next_try"] = (now() + datetime.timedelta(hours=1)).isoformat()
             self.store.update(i["id"], build=json.dumps(s))
-            raise Pause(str(e))
+            held = stuck(self.store, i)
+            raise Spent(str(e), held[1]) if held else Pause(str(e))
         except Exception as e:
             self.trouble("build", e, p["slug"])
             s["tries"] += 1
@@ -594,6 +705,9 @@ class Engine:
                 return
             s.update(ok=False, note="Stopped after three errors. The last one: " + safe.scrub(str(e))[:500])
         found = s.get("found", [])
+        if self.store.get("model:%d" % i["id"]):  # the switch was for this build only
+            for k in ("model", "builder"):
+                self.store.set("%s:%d" % (k, i["id"]), "")
         if s["ok"] or not s.get("was"):
             self.store.move(i["id"], ("approved",), status="built" if s["ok"] else "build_failed", branch=branch if s["ok"] else "", build_note=s["note"], build="", found=json.dumps(found))
         self.drop_build(p, tree, copy)
@@ -611,7 +725,7 @@ class Engine:
         github.git("worktree", "prune", cwd=github.folder(p, "repo"))
 
     def build_prepare(self, p, i, s, tree, copy, branch):
-        self.need_agy()  # no point in writing code nobody can review
+        self.reviewer(i)  # no point in writing code nobody can review
         self.ready_to_write(i)
         github.update(p)
         self.drop_build(p, tree, copy)
@@ -625,9 +739,21 @@ class Engine:
         withheld = safe.make_view(tree, files, copy, masks)
         s.update(base=github.git("rev-parse", "HEAD", cwd=tree), withheld=withheld, masks=masks, files=safe.files_in(copy), phase="write")
 
+    def reviewer(self, i):
+        """The model that reviews this build. Claude steps in only when Antigravity is used up and you switched this build to Claude."""
+        try:
+            self.need_agy()
+            return setting(self.store, "model_review")
+        except Spent:
+            if not (self.store.get("model:%d" % i["id"]) and is_claude(writer(self.store, i))):
+                raise
+        model = second(writer(self.store, i))
+        self.need_claude(model)
+        return model
+
     def ready_to_write(self, i):
         if builder(self.store, i) == "Claude":
-            self.need_claude()
+            self.need_claude(writer(self.store, i))
         elif setting(self.store, "model_build_agy") == setting(self.store, "model_review"):
             raise agy.SignIn("The model that builds must differ from the one that reviews. Change one of them in Settings.")
         self.store.set("blocked:claude", "")
@@ -662,7 +788,8 @@ class Engine:
         if s["fails"]:
             parts.append("# Your earlier attempt is already in the files, but it is not ready\nFix these problems and change nothing else. If you notice other problems, leave them and name them in your summary:\n\n" + "\n\n".join(s["fails"]))
         who = builder(self.store, i)
-        eng, model = ("claude", setting(self.store, "model_build")) if who == "Claude" else ("agy", setting(self.store, "model_build_agy"))
+        model = writer(self.store, i)
+        eng = "claude" if who == "Claude" else "agy"
         job = Job(self.store, "build", p["slug"], i["id"], model=model)
         try:
             s["summary"], info = self.write_code(who, "\n\n".join(x for x in parts if x), model, copy, job.step)
@@ -672,6 +799,7 @@ class Engine:
             raise
         except (claude.ClaudeError, agy.AgyError) as e:
             self.store.log("build", False, p["slug"], eng, str(i["id"]), model, error=safe.scrub(str(e)))
+            self.ran_out(self.store, model, e)
             raise
         finally:
             self.store.write("UPDATE jobs SET ended=? WHERE id=? AND ended=''", now().isoformat(), job.id)
@@ -697,12 +825,12 @@ class Engine:
         self.after_gate(s, fails, "review")
 
     def build_review(self, p, i, s, tree, copy, branch):
-        self.need_agy()
+        model = self.reviewer(i)
         diff = self.safe_diff(p, tree, s)
         ans = self.ask("review", p, [agy.prompt("common", name=p["name"], about=p["about"]), "# The founder's rules for this project\n" + read(github.folder(p, "founder.md"), "None."),
                                      "# Idea\n" + idea_text(p, i),
                                      "# Already known, the founder decided to leave these. Do not list them again\n" + "\n".join("- " + x for x in s["left"]) if s.get("left") else "", "# Diff\n" + diff[:150000], self.job("review")],
-                       obj(approve={"type": "boolean"}, problems={"type": "array", "items": TEXT}), copy, "")
+                       obj(approve={"type": "boolean"}, problems={"type": "array", "items": TEXT}), copy, "", model=model)
         # The builder does not act on these by itself. The founder ticks the ones worth fixing.
         s["found"] = s.get("left", []) + ([] if ans["approve"] else ans["problems"] or ["The reviewer did not approve and gave no reason."])
         s["phase"] = "commit"
@@ -853,6 +981,8 @@ class Engine:
             self.store.set("doing", "")
         except Pause as e:
             self.store.set("doing", "")
+            if isinstance(e, Spent) and e.until and str(e).startswith("Antigravity"):  # nothing to try before then
+                self.store.set("blocked_until:agy", e.until)
             print(now().isoformat(), "stopped:", e, flush=True)
 
 

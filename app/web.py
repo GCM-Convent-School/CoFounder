@@ -193,6 +193,9 @@ class Pages:
             stop = '<p class="dim">Stopping after this step.</p>' if self.s.get("stop") else self.button("/stop", "Stop after this step")
             return "".join(b) + ('<p class="dim">%s</p>' % e(self.s.get("doing")) if self.s.get("doing") else "") + stop
         q = engine.build_queue(self.s)
+        stalls = [x for x in (self.stall(i, "home") for i in q) if x]
+        if stalls:
+            return "".join(stalls[:3]) + ('<p class="dim">And %d more waiting for the same reason.</p>' % (len(stalls) - 3) if len(stalls) > 3 else "")
         hold = engine.on_hold(self.s)
         nxt = [] if hold else engine.due(self.s)
         acts = (self.complete(q[0], True) + (self.button("/complete-all", "Complete all %d now" % len(q)) if len(q) > 1 else "") + self.button("/idea/%d/builder" % q[0]["id"], "Let %s build it" % other(engine.builder(self.s, q[0])), to=other(engine.builder(self.s, q[0])), back="home") if q else "") + (self.button("/project/%s/review" % nxt[0], "Review %s now" % self.names[nxt[0]], back="home") if nxt else "")
@@ -225,12 +228,28 @@ class Pages:
         """Where an accepted idea stands: being built, pressed and waiting, or its place in the queue."""
         if self.building(i):
             return "building: " + json.loads(i["build"] or "{}").get("phase", "starting")
+        held = engine.stuck(self.s, i)
+        if held:
+            return "%s at %s" % ("continues" if self.s.get("resume:%d" % i["id"]) else "can continue", engine.clock(held[1]))
         return "starts as soon as the builder is free" if i["id"] in engine.rushed(self.s) else engine.builder(self.s, i) + (", next in line" if n == 0 else ", number %d" % (n + 1))
+
+    def stall(self, i, back=""):
+        """A limit stands in the way: why, and your two ways on. Nothing when there is none."""
+        held = engine.stuck(self.s, i) if i["status"] == "approved" and i["kind"] == "code" else None
+        if not held:
+            return ""
+        why, until = held
+        at, here = engine.clock(until), "/idea/%d/" % i["id"]
+        planned = self.s.get("resume:%d" % i["id"])
+        ways = "".join(self.button(here + "go", "Use %s now" % label, n == 0, model=m, back=back) for n, (m, label) in enumerate(engine.ways_on(self.s, i)))
+        later = self.button(here + "wait", "Do not continue by itself", on=0, back=back) if planned else self.button(here + "wait", "Continue at " + at, on=1, back=back)
+        return '<div class="box stall"><b>%s until %s</b><p>%s</p><p>%s</p><div class="acts">%s%s</div></div>' % (
+            e(why), e(at), e(i["pitch"] or i["title"]), "It continues by itself at %s, if this Mac is awake." % e(at) if planned else "It waits for you. Nothing done so far is lost.", ways, later)
 
     def complete(self, i, main=False):
         """The one button that finishes this task, or nothing when it is already on its way or needs your eyes first."""
         st, code, found = i["status"], i["kind"] == "code", len(json.loads(i["found"]))
-        if self.building(i) or i["id"] in engine.rushed(self.s) or not code and st not in ("approved", "proposed") or not (self.s.project(i["project"]) or {}).get("send_ok"):
+        if self.building(i) or i["id"] in engine.rushed(self.s) or not code and st not in ("approved", "proposed") or not (self.s.project(i["project"]) or {}).get("send_ok") or st == "approved" and code and engine.stuck(self.s, i):
             return ""
         label = {"proposed": "Accept and complete now" if code else "Accept, we will do it", "approved": "Complete now" if code else "Mark as complete", "built": "Fix all %d now" % found if found else "",
                  "build_failed": "Yes, it is done" if done_before(i) else "Try again now"}.get(st)
@@ -305,6 +324,12 @@ class Pages:
                 b.append('<div class="offer">%s%s</div>' % ('<div class="dim">This is what will be recorded</div><p>%s</p>' % e(m["note"]) if m["note"] else "", self.button(here + "/offer", can[m["offer"]][0], True, m=m["id"])))
         asks = [x for x in (ASKS if i else DESK_ASKS) if x not in [m["text"] for m in said[-12:]]]
         tail = '<div id="asks">%s</div>' % "".join('<button form="ask" name="quick" value="%s" data-ask="%s" formnovalidate>%s</button>' % (e(x), e(x), e(x)) for x in asks) if asks and not live.HUB.busy(key) else ""
+        agent = "talk" if i else "desk"
+        held = engine.spent(self.s, setting(self.s, "model_" + agent))
+        if held:
+            others = [[m, n] for m, n in CLAUDE_MODELS[:2] + [["gemini-helium-low", "Antigravity"]] if not engine.spent(self.s, m)]
+            tail = '<div class="offer"><p>%s until %s.</p>%s</div>' % (e(held[0]), e(engine.clock(held[1])), "".join(
+                self.button("/agent/%s/model" % agent, "Talk with " + n, k == 0, model=m, back="/idea/%d" % i["id"] if i else "/") for k, (m, n) in enumerate(others)))
         return '<div id="msgs">%s<div id="live" role="status"></div>%s</div>' % ("".join(b), tail)
 
     def chat(self, i=None):
@@ -504,7 +529,7 @@ class Pages:
     def idea(self, i):
         p = self.s.project(i["project"])
         b = ['<div class="dim"><a href="/project/%s">%s</a> · %s · %s</div><h1>%s</h1><p class="dim">#%d %s</p>' % (e(p["slug"]), e(p["name"]), e(i["division"]), e(STATUS[i["status"]]), e(i["pitch"] or i["title"]), i["id"], e(i["title"] if i["pitch"] else "")),
-             self.plain(i), '<div class="acts talkto"><a class="btn" href="#chat">Talk it over</a></div>']
+             self.plain(i), self.stall(i), '<div class="acts talkto"><a class="btn" href="#chat">Talk it over</a></div>']
         if i["status"] == "proposed":
             return self.page(i["title"], "/decide", self.card(i), idea=i)
         if i["outcome"]:
@@ -761,7 +786,7 @@ class Pages:
     # --- changes. Each returns the page to show next.
     def post(self, u, f):
         s = self.s
-        m = re.match(r"^/idea/(\d{1,9})/(decide|tick|shipped|build|builder|complete|fix|later|undo|say|offer|warm|read|stop)$", u)
+        m = re.match(r"^/idea/(\d{1,9})/(decide|tick|shipped|build|builder|go|wait|complete|fix|later|undo|say|offer|warm|read|stop)$", u)
         if m:
             i = s.idea(int(m.group(1)))
             if not i:
@@ -786,6 +811,8 @@ class Pages:
             else:
                 new = {model_key(s, a): model}
             self.save_settings({k: check_setting(k, v) for k, v in new.items()})
+            if re.match(r"^/(idea/\d{1,9})?$", f.get("back", "")):
+                return f["back"]
             return "/agents#" + a
         m = re.match(r"^/desk/(say|offer|warm|read|stop)$", u)
         if m:
@@ -879,7 +906,21 @@ class Pages:
             return here
         if what == "complete":
             return self.finish(i)
+        if what in ("go", "wait"):
+            there, held = "/" if f.get("back") == "home" else here, engine.stuck(s, i)
+            if i["status"] != "approved" or i["kind"] != "code" or self.building(i):
+                raise Problem("This one is already on its way, or has moved on.")
+            if what == "wait":
+                s.set("resume:%d" % i["id"], (held[1] if held else now().isoformat()) if f.get("on") == "1" else "")
+                return there
+            if f.get("model") not in [m for m, _ in engine.ways_on(s, i)]:
+                raise Problem("That model cannot take over right now.")
+            engine.switch(s, i, f["model"])
+            engine.rush(s, i["id"])
+            start("rush")
+            return there
         if what == "builder":
+            s.set("model:%d" % i["id"], "")
             s.set("builder:%d" % i["id"], check_setting("builder", f.get("to", "")))
             return "/" if f.get("back") == "home" else here
         if what == "fix":

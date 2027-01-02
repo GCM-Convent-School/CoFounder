@@ -1,6 +1,6 @@
 import io
 import datetime, json, os, unittest
-import base
+import base, conf
 from base import idea, project, store, verdict
 import agy, claude, engine, github, sense
 from conf import ago, plain_markdown, check_setting
@@ -68,6 +68,17 @@ class Core(unittest.TestCase):
         self.assertEqual(agy.parse_usage("G\tWeekly Limit Remaining\t100%\tx\nO\tWeekly Limit Remaining\t37%\tx"), 37)
         self.assertIsNone(agy.parse_usage(""))
         self.assertIn("verify", agy.needs_person("Error: Eligibility check failed: not eligible. Verify your account to continue."))
+
+    def test_when_a_limit_is_full_again(self):
+        at = lambda h, f="%b %-d at %-I:%M%p": (conf.now() + datetime.timedelta(hours=h)).strftime(f)
+        self.assertEqual(conf.moment("nonsense"), "")
+        d = (conf.now() + datetime.timedelta(hours=3)).replace(second=0)
+        self.assertEqual({conf.moment(at(3)), conf.moment(at(3, "%-d %b, %H:%M"))}, {d.isoformat()})
+        said = lambda *rows: (self.s.set("limits:claude", json.dumps(rows)), [bool(engine.spent(self.s, m)) for m in ("opus", "sonnet")])[1]
+        self.s.set("quota_at:claude", conf.now().isoformat())
+        self.assertEqual(said(["Current week (all models)", 60, at(3)], ["Current week (Opus)", 0, at(3)]), [True, False])
+        self.assertEqual(said(["Current session", 0, at(3)]), [True, True])
+        self.assertEqual(said(["Current session", 0, at(-1)]), [False, False])
 
     def test_low_or_unknown_quota_stops_agents(self):
         e, real = engine.Engine(self.s, forced=True), agy.weekly_quota

@@ -68,6 +68,8 @@ def main(argv):
             store.set("news", "")
             import web
             subprocess.run(["/usr/bin/open", web.ticket()])
+        if not store.get("paused"):
+            engine.resume(store)
         if engine.rushed(store):  # pressed in the dashboard, and the Mac restarted before it was done
             e = engine.Engine(store, forced=True)
             return locked(lambda: now_please(e, e.build_rushed), quiet=True)
