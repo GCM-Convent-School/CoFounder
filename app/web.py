@@ -21,7 +21,7 @@ import harbour
 import live
 import sense
 from conf import AGY_MODELS, APP, BUILDERS, CLAUDE_MODELS, DAYS, PORT, SETTINGS, check_setting, is_claude, now, path, plain_steps, read, save, setting
-from store import Store
+from store import Store, plain_lines
 
 e = lambda s: H.escape(str(s))  # everything shown may have come from a model or the web
 HOSTS = {"127.0.0.1:%d" % PORT, "localhost:%d" % PORT}
@@ -29,7 +29,7 @@ STATUS = {"new": "Not judged yet", "parked": "Good, but not among the best", "ki
           "approved": "Accepted", "rejected": "Rejected", "expired": "Expired", "built": "Built, ready to review", "build_failed": "Build failed",
           "shipped": "Shipped, being measured", "measured": "Measured"}
 
-NAV = (("/", "Home"), ("/decide", "Decide"), ("/builds", "Builds"), ("/projects", "Projects"), ("/agents", "Team"), ("/more", "More"))
+NAV = (("/", "Home"), ("/mine", "My list"), ("/decide", "Decide"), ("/builds", "Builds"), ("/projects", "Projects"), ("/agents", "Team"), ("/more", "More"))
 TEAM = {"desk": "Chief of staff", "talk": "Partner", "scan": "Scout", "critic": "Skeptic", "explain": "Explainer", "brain": "Analyst", "retro": "Coach", "shared": "Librarian", "build": "Builder", "review": "Reviewer"}
 HUE = {a: n for n, a in enumerate(TEAM)}
 MORE = (("/ideas", "All ideas", "Every idea so far and what became of it"), ("/report", "Weekly report", "What was found this week, and posting it to UpDesk"),         ("/log", "Log", "Every job, failure and token used"), ("/settings", "Settings", "Timing, limits, models, and pausing the background work"))
@@ -145,8 +145,8 @@ class Pages:
 
     def nav(self, here=""):
         here = "/more" if here in [m[0] for m in MORE] else here
-        n = len(self.waiting())
-        return "".join('<a href="%s"%s>%s%s</a>' % (u, ' aria-current="page"' if u == here else "", t, " <b>%d</b>" % n if u == "/decide" and n else "") for u, t in NAV)
+        n = len(self.pending())
+        return "".join('<a href="%s"%s>%s%s</a>' % (u, ' aria-current="page"' if u == here else "", t, " <b>%d</b>" % n if u == "/mine" and n else "") for u, t in NAV)
 
     def page(self, title, here, body, idea=None, wide=False):
         """Every page: the work on the left and the conversation on the right, about this idea or about everything."""
@@ -290,13 +290,11 @@ class Pages:
         return [("/project/" + p["slug"], p["name"], self.hue(p["slug"]), bool(p["reviewed"]), n) for n, p in rows]
 
     def home(self):
-        s, left = self.s, self.waiting()
-        props, built = [i for i in left if i["status"] == "proposed"], [i for i in left if i["status"] == "built"]
-        need = " and ".join(x for x in ("%d finished build%s to check" % (len(built), "" if len(built) == 1 else "s") if built else "", "%d decision%s" % (len(props), "" if len(props) == 1 else "s") if props else "") if x)
+        s, n = self.s, len(self.pending())
         parts = self.parts()
         b = ['<div class="hero %s">%s<div class="say"><h1>%s</h1>%s</div></div>' % (
-                 harbour.sky(now().hour), harbour.scene(self.boats(), now().hour, bool(parts["beam"])), "%s waiting for you" % need if need else "Nothing needs you right now",
-                 '<div class="acts"><a class="btn main" href="/decide">Start deciding</a><a class="btn talkto" href="#chat">Talk to CoFounder</a></div>' if need else ""), self.alerts(),
+                 harbour.sky(now().hour), harbour.scene(self.boats(), now().hour, bool(parts["beam"])), "%d thing%s waiting for you" % (n, "" if n == 1 else "s") if n else "Nothing needs you right now",
+                 '<div class="acts"><a class="btn main" href="/mine">Open my list</a><a class="btn talkto" href="#chat">Talk to CoFounder</a></div>' if n else ""), self.alerts(),
              '<h2>Working now</h2><div id="now">%s</div><h2>Left this week</h2><div id="week">%s</div><h2>From idea to result</h2><div id="flow" class="flow">%s</div><h2>Your projects</h2><div class="map">' % (parts["now"], parts["week"], parts["flow"])]
         refresh(s)
         for p in s.projects():
@@ -447,7 +445,7 @@ class Pages:
     def plain(self, i):
         """The idea in the founder's words: the moment it goes wrong, the same moment put right, and the catch while it is still a choice."""
         done = i["status"] in ("built", "shipped", "measured")
-        rows = [("was", "The problem", i["cost"] or i["problem"]), ("fine", "With this change" if done else "If we fix it", i["gain"] or i["proposal"])]
+        rows = [("was", "The problem", i["cost"] or i["problem"]), ("fine", "With this change" if done else "If we fix it" if i["gain"] or i["problem"] else "What you asked for", i["gain"] or i["proposal"])]
         return '<div class="story">%s</div>%s' % ("".join('<div class="%s"><b>%s</b><p>%s</p></div>' % (c, k, e(v)) for c, k, v in rows if v),
                                                   "" if done else "".join('<p class="catch"><b>%s</b> %s</p>' % (k, e(v)) for k, v in (("What we would do:", i["plan"]), ("The catch:", i["doubt"])) if v))
 
@@ -508,6 +506,59 @@ class Pages:
                     if n is not None else '<b>All steps are done</b><br><span class="dim"><a href="/idea/%d">%s</a></span>' % (i["id"], e(i["pitch"] or i["title"])))
             b.append('<div class="row"><div>%s</div>%s</div>' % (what, self.button("/idea/%d/tick" % i["id"], "Done", n=n, back="today") if n is not None else self.button("/idea/%d/shipped" % i["id"], "Start measuring")))
         return "<h2>Your next steps</h2>" + "".join(b) if b else ""
+
+    def pending(self):
+        """Everything that waits for the founder, in the order to do it: (group, what, why, button)."""
+        s, out = self.s, []
+        link = lambda href, text: '<a class="btn" href="%s">%s</a>' % (href, text)
+        name = lambda i: i["pitch"] or i["title"]
+        where = lambda i: self.names.get(i["project"], i["project"])
+        for who in ("agy", "claude"):
+            if s.get("blocked:" + who):
+                out.append(("Unblock", s.get("blocked:" + who), "Work stands still until this is done", link("/settings", "Open")))
+        for i in s.ideas("approved"):
+            if i["kind"] == "code" and not s.get("resume:%d" % i["id"]) and engine.stuck(s, i):
+                out.append(("Unblock", name(i), where(i) + " · a limit ran out. Choose how to go on", link("/idea/%d" % i["id"], "Choose")))
+        for i in s.ideas("build_failed"):
+            out.append(("Unblock", name(i), where(i) + (" · looks already done. Confirm it" if done_before(i) else " · could not be built. Try again or drop it"), link("/idea/%d" % i["id"], "Open")))
+        for i in (x for x in self.waiting() if x["status"] == "built"):
+            out.append(("Check", name(i), "%s · %s" % (where(i), self.verdict(i)[0].lower()), link("/idea/%d" % i["id"], "Check it")))
+        for x in s.todos():
+            out.append(("Do", x["text"], self.names.get(x["project"], "Your own"), self.button("/mine/%d/done" % x["id"], "Done")))
+        for i in s.ideas("approved"):
+            steps = json.loads(i["steps"]) if i["kind"] == "people" else []
+            n = next((n for n, x in enumerate(steps) if not x["done"]), None)
+            if n is not None:  # only the next step: the rest comes when it is done
+                out.append(("Do", steps[n]["text"], "%s · step %d of %d" % (where(i), n + 1, len(steps)), self.button("/idea/%d/tick" % i["id"], "Done", n=n, back="mine")))
+            elif steps:
+                out.append(("Do", name(i), where(i) + " · all steps are done", self.button("/idea/%d/shipped" % i["id"], "Start measuring")))
+        for i in (x for x in self.waiting() if x["status"] == "proposed"):
+            out.append(("Decide", name(i), where(i), link("/idea/%d" % i["id"], "Decide")))
+        priv = [p["name"] for p in s.projects() if p["enabled"] and not p["send_ok"]]
+        if priv:
+            out.append(("Decide", "May CoFounder read %s?" % (priv[0] if len(priv) == 1 else "%d private projects" % len(priv)), ", ".join(priv), link("/projects#private", "Choose")))
+        return out
+
+    def mine(self):
+        """What is pending on the founder's side, in one place."""
+        s, todo = self.s, self.pending()
+        row = lambda x: '<div class="row"><div><b>%s</b><br><span class="dim">%s</span></div>%s</div>' % (e(x[1]), e(x[2]), x[3])
+        b = ["<h1>My list</h1>", '<p class="dim">%s</p>' % ("%d thing%s waiting for you. One at a time." % (len(todo), "" if len(todo) == 1 else "s") if todo else "Nothing is waiting for you.")]
+        if todo:
+            b.append('<div class="box first"><span class="dim">Start with this</span>%s</div>' % row(todo[0]))
+        opts = '<option value="">No project</option>' + "".join('<option value="%s">%s</option>' % (e(k), e(v)) for k, v in sorted(self.names.items(), key=lambda x: x[1].lower()))
+        b.append(self.form("/mine/add", '<label for="todo">Add something you need to do</label><div class="adder"><input id="todo" type="text" name="text" maxlength="300" required><select name="about" aria-label="Project">%s</select><button>Add</button></div>' % opts))
+        for group, title in (("Unblock", "Unblock the team"), ("Check", "Check what is finished"), ("Do", "Do yourself"), ("Decide", "Decide")):
+            rows = [x for x in todo[1:] if x[0] == group]
+            if rows:
+                b.append("<h2>%s</h2>%s" % (title, "".join(map(row, rows))))
+        later = [i for i in s.ideas("built", "proposed") if i["later"] > now().date().isoformat()]
+        if later:
+            b.append('<details><summary>Put off until later (%d)</summary>%s</details>' % (len(later), "".join('<div class="row"><div>%s</div></div>' % self.head(i) for i in later)))
+        done = s.rows("SELECT * FROM todos WHERE done>=? ORDER BY done DESC LIMIT 30", engine.ago(days=7))
+        if done:
+            b.append('<details><summary>Done this week (%d)</summary>%s</details>' % (len(done), "".join('<div class="row"><div>%s</div>%s</div>' % (e(x["text"]), self.button("/mine/%d/undo" % x["id"], "Undo")) for x in done)))
+        return self.page("My list", "/mine", "".join(b))
 
     def more(self):
         return self.page("More", "/more", "<h1>More</h1>%s%s" % (self.status(), "".join('<div class="row"><div><h3><a href="%s">%s</a></h3><span class="dim">%s</span></div></div>' % m for m in MORE)))
@@ -832,7 +883,7 @@ class Pages:
         m = re.match(r"^/chat/(\d{1,9})$", u)
         if m and (m.group(1) == "0" or self.s.idea(int(m.group(1)))):
             return self.messages(self.s.idea(int(m.group(1))))
-        fixed = {"/ideas": self.ideas, "/more": self.more, "/projects": self.projects, "/builds": self.builds, "/report": self.report, "/agents": self.agents, "/log": self.log, "/settings": self.settings}
+        fixed = {"/ideas": self.ideas, "/mine": self.mine, "/more": self.more, "/projects": self.projects, "/builds": self.builds, "/report": self.report, "/agents": self.agents, "/log": self.log, "/settings": self.settings}
         if u in fixed:
             return fixed[u]()
         m = re.match(r"^/idea/(\d{1,9})$", u)
@@ -877,6 +928,17 @@ class Pages:
         m = re.match(r"^/desk/(say|offer|warm|read|stop)$", u)
         if m:
             return self.converse(0, m.group(1), f, "/")
+        if u == "/mine/add":
+            if f.get("about") and not s.project(f["about"]):
+                raise Problem("That project is not here any more.")
+            if not plain_lines(f.get("text", "")):
+                raise Problem("Write what you need to do first.")
+            s.add_todos(f["text"][:4000], f.get("about", ""))
+            return "/mine"
+        m = re.match(r"^/mine/(\d{1,9})/(done|undo)$", u)
+        if m:
+            s.write("UPDATE todos SET done=? WHERE id=?", now().isoformat() if m.group(2) == "done" else "", int(m.group(1)))
+            return "/mine"
         if u == "/complete-all":
             for i in engine.build_queue(s):
                 if self.complete(i):
@@ -958,7 +1020,7 @@ class Pages:
                 raise Problem("That checklist item is gone.")
             steps[int(n)]["done"] = not steps[int(n)]["done"]
             s.update(i["id"], steps=json.dumps(steps))
-            return "/decide" if f.get("back") == "today" else here
+            return {"today": "/decide", "mine": "/mine"}.get(f.get("back"), here)
         if what == "shipped":
             if i["status"] not in ("approved", "built", "build_failed"):
                 raise Problem("Only an accepted idea can be marked as live.")
@@ -1026,10 +1088,23 @@ class Pages:
         if not m or str(m["id"]) != n or m["used"] or m["offer"] not in can or live.HUB.busy(key):
             raise Problem("This button is out of date. Ask again.")
         do, _, target = m["offer"].partition(" ")
-        note, there = m["note"], here
+        note, there, new = m["note"], here, ""
         i = self.s.idea(int(target)) if target.isdigit() else i
         if do == "remember":
             self.remember(self.s.project(i["project"]) if i else None, note)
+        elif do == "todo":
+            self.s.add_todos(note, i["project"] if i else "")
+            new = "/mine"
+        elif do == "done":
+            self.post("/mine/%s/done" % target, {})
+            new = "/mine"
+        elif do == "add":
+            n = engine.add_task(self.s, target or i["project"], note)
+            if not n:
+                raise Problem("There is already a task like this one in that project.")
+            new = there = "/idea/%d" % n
+        elif do == "change":
+            self.rewrite(i, note)
         elif do == "review":
             start("review", target)
         elif do == "build":
@@ -1047,7 +1122,17 @@ class Pages:
                 note = i["reason"] + "\n" + note  # what you wrote earlier still counts
             there = self.change_idea(i, "decide", {"do": do, "note": note})
         self.s.write("UPDATE talk SET used=? WHERE id=?", can[m["offer"]][0], m["id"])
-        return there if key else "/"
+        return new or (there if key else "/")
+
+    def rewrite(self, i, note):
+        """Changes what a task says, and leaves your decision about it as it was."""
+        f = {"reason": note}
+        if i["kind"] == "people":
+            done = {x["text"] for x in json.loads(i["steps"]) if x["done"]}
+            steps = plain_lines(note)[:10]
+            f = {"steps": json.dumps([{"text": x, "done": x in done} for x in steps])}
+        if self.building(i) or i["build"] or not self.s.move(i["id"], ("proposed", "approved"), **f):
+            raise Problem("This one is already being built. Wait for it, then ask for the change.")
 
     def put_off(self, i, note=None):
         f = {"later": (now().date() + datetime.timedelta(days=1)).isoformat()}

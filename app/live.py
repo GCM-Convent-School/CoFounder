@@ -28,7 +28,7 @@ def split_reply(text, can):
         return text.strip(), "", ""
     what, note = m.group(1).strip().strip("`*.").lower(), (m.group(2) or "").strip()[:2000]
     what = what if what in can else what.split(" ")[0]
-    ok = what in can and (note or what.split(" ")[0] in ("later", "build", "review"))
+    ok = what in can and (note or what.split(" ")[0] in ("later", "build", "review", "done"))
     return text[:m.start()].strip(), what if ok else "", note if ok else ""
 
 

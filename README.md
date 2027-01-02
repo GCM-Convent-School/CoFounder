@@ -7,6 +7,7 @@ Runs in the background on this Mac, reviews your software projects and brings at
 Open **CoFounder** from Spotlight or your Applications folder. It also opens by itself, at most once a day, when you come back to the Mac and something new is waiting (you can turn that off in Settings).
 
 1. **Home** is the harbour. Every project is a boat and CoFounder is the lighthouse. Full sail: reviewed. A number on the mast: decisions waiting. The lamp shines while an agent works, and the sky follows the time of day. Below it: who is working on what, step by step as it happens, then every piece of work from decision to measured result.
+   **My list**: everything that waits for you, in the order to do it, plus your own to-dos. The chat can add to it, and can add or change tasks; nothing happens until you press its button.
 2. **Decide**: one decision at a time: yes, tomorrow, or no with a one-tap reason. Add a remark to any of them; it goes to the builder. There is an undo.
 3. **The conversation** is always beside the page (below it on a narrow screen). On an idea it talks about that idea and checks the code; elsewhere your chief of staff answers about everything. Answers and the files being read appear as they happen, and you can stop it. When you agree on something you get one button that records or starts it. Nothing happens until you press it. Enter sends, Shift+Enter starts a new line, `/` jumps to the box.
 4. **Team**: every agent, its instructions, and your remarks for one of them or for all.

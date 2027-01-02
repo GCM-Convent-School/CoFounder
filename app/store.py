@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS talk(
 CREATE TABLE IF NOT EXISTS jobs(
   id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, pid INTEGER, agent TEXT, project TEXT, idea INTEGER DEFAULT 0, division TEXT DEFAULT '',
   model TEXT DEFAULT '', steps TEXT DEFAULT '[]', ended TEXT DEFAULT '', ok INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS todos(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, project TEXT DEFAULT '', text TEXT, done TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
 """
 # new -> proposed | parked | killed; proposed -> approved | rejected | expired;
@@ -46,6 +47,11 @@ ACCEPTED = ("approved", "built", "build_failed", "shipped", "measured")
 def words(s):
     stop = {"a", "an", "the", "for", "to", "of", "and", "in", "on", "with", "by", "so", "add", "show", "make"}
     return {w for w in re.findall(r"[a-z0-9]+", s.lower()) if w not in stop}
+
+
+def plain_lines(text):
+    """The lines of a list, without its bullets and numbers."""
+    return [x for x in (re.sub(r"^\s*(?:[-*•]|\d+[.)])\s+", "", x).strip() for x in text.splitlines()) if x]
 
 
 def similar(a, b):
@@ -156,6 +162,20 @@ class Store:
             except OSError:  # its process is gone, so it is not working any more
                 self.write("UPDATE jobs SET ended=? WHERE id=?", now().isoformat(), j["id"])
         return out
+
+    # --- the founder's own list
+    def todos(self):
+        return self.rows("SELECT * FROM todos WHERE done='' ORDER BY id")
+
+    def add_todos(self, text, project=""):
+        """One thing per line. Returns how many were added; what is already on the list is not added twice."""
+        have, n = {x["text"].lower() for x in self.todos()}, 0
+        for x in plain_lines(text)[:20]:
+            if x.lower() not in have:
+                have.add(x.lower())
+                self.write("INSERT INTO todos(at,project,text) VALUES(?,?,?)", now().isoformat(), project, x[:300])
+                n += 1
+        return n
 
     # --- the conversation about an idea. who: you, cofounder, or error
     def talk(self, i):

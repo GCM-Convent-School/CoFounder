@@ -18,7 +18,7 @@ import sense
 import updesk
 from conf import (CLAUDE_MODELS, clock, is_claude, moment, DAYS, EXPIRE_DAYS, HOME, MAX_CHANGED_LINES, MAX_WAITING, MEASURE_AFTER_DAYS, PORT, SCANS_PER_REVIEW, ago, now, path,
                   plain_markdown, read, save, setting, sh)
-from store import ACCEPTED, Job, Store
+from store import plain_lines, ACCEPTED, Job, Store
 
 TEXT = {"type": "string"}
 SCORE = {"type": "integer", "minimum": 1, "maximum": 5}
@@ -107,6 +107,26 @@ def build_queue(store):
     return sorted(waiting, key=lambda i: (not i["build"], i["decided"]))
 
 
+# New work the founder asks for in a conversation. Pressing the button is the approval, so it skips the Decide page.
+ADD = {"add": ("Add this task and build it", "adds a NEW task to this project and puts it in line to be built. First line of the note: what gets better, at most 9 words. Lines after it: what to do"),
+       "todo": ("Add to my list", "puts things the founder or the team must do themselves on the founder's own list. The note holds one thing on each line, short, starting with a verb, and nothing else")}
+
+
+def add_task(store, slug, note):
+    """A task for the builder that the founder asked for, already accepted. Its id, or None when the project has one like it."""
+    lines = plain_lines(note)
+    if len(lines) == 1:  # all in one line: the first sentence names it
+        lines = re.split(r"(?<=[.!?:])\s+", lines[0], maxsplit=1)
+    if not lines:
+        return None
+    title = lines[0].rstrip(".:")[:120]
+    n = store.add_idea(slug, "founder", {"title": title, "kind": "code", "problem": "", "evidence": "", "proposal": "\n".join(lines[1:] or lines), "source": "You asked for this",
+                                         "metric": sense.BY_HAND, "expected": "See if it does what you asked for."})
+    if n:
+        store.update(n, status="approved", pitch=title, decided=now().isoformat())
+    return n
+
+
 def offers(i):
     """{what: (button, what it does)}: everything that can be decided about an idea as it stands now."""
     st, code, out = i["status"], i["kind"] == "code", {}
@@ -116,10 +136,13 @@ def offers(i):
         out["accept"] = ("Yes, build it this way", "accepts the idea; it is then built, following the note") if code else ("Yes, we will do this", "accepts the idea as a checklist for people, with the note")
     if st == "built":
         out["fix"] = ("Change it like this", "sends the finished change back to the builder to do what the note says, and nothing else")
+    if st in ("proposed", "approved") and not i["build"]:
+        out["change"] = ("Change the task", "rewrites this task without deciding anything else. The note replaces " + ("your earlier notes, so it must hold everything that still counts" if code else "the checklist: one step on each line, including the steps that stay, word for word"))
     if st in ("proposed", "approved", "built", "build_failed"):
         out["reject"] = ("No, drop this idea", "rejects the idea; the note is the reason, and CoFounder learns from it")
     if st in ("proposed", "built"):
         out["later"] = ("Ask me again tomorrow", "puts the idea away until tomorrow")
+    out.update(ADD)
     out["remember"] = ("Remember this rule", "saves the note as a lasting rule for every agent on this project; only for something that holds beyond this idea")
     return out
 
@@ -132,13 +155,16 @@ def desk_offers(store):
         if not store.project(i["project"])["send_ok"]:
             continue
         for k, v in offers(i).items():
-            if k != "remember":
+            if k != "remember" and k not in ADD:
                 out["%s %d" % (k, i["id"])] = ("%s: %s" % (v[0], what), v[1])
         if i["id"] in queue and json.loads(i["build"] or "{}").get("phase", "prepare") == "prepare":
             out["build %d" % i["id"]] = ("Complete now: %s" % what, "starts building this accepted idea now, or right after the work under way; the day's limit does not hold it back")
     for p in store.projects():
         if p["enabled"] and p["send_ok"]:
+            out["add " + p["slug"]] = ("%s: %s" % (ADD["add"][0], p["name"]), ADD["add"][1].replace("this project", p["name"]))
             out["review " + p["slug"]] = ("Review %s now" % p["name"], "sends the agents through this project now; takes 5 to 10 minutes and part of the weekly quota")
+    out["todo"] = ADD["todo"]
+    out.update({"done %d" % x["id"]: ("Mark as done: " + x["text"], "ticks this off the founder's own list") for x in store.todos()})
     out["remember"] = ("Remember this rule", "saves the note as a lasting rule for every agent on every project")
     return out
 
@@ -623,6 +649,7 @@ class Engine:
         short = lambda i: {"number": i["id"], "project": ok[i["project"]]["name"], "what": i["pitch"] or i["title"], "gain": i["gain"], "catch": i["doubt"], "status": i["status"],
                            "who": builder(s, i) if i["kind"] == "code" else "people", "impact": i["impact"], "confidence": i["confidence"], "effort": i["effort"], "notes": i["reason"], "outcome": i["outcome"]}
         desk = {"today": now().strftime("%A %d %B %Y, %H:%M"), "ideas": [short(i) for i in s.ideas("proposed", "approved", "built", "build_failed", "shipped", "measured") if i["project"] in ok],
+                "the_founders_own_list": [x["text"] for x in s.todos()], "checklist_steps_open": [x["text"] for i in s.ideas("approved") if i["kind"] == "people" and i["project"] in ok for x in json.loads(i["steps"]) if not x["done"]],
                 "builds_today": "%d of %d" % (self.builds_today(), setting(s, "builds_per_day")), "build_order": [i["id"] for i in build_queue(s)], "next_reviews": [ok[x]["name"] for x in due(s) if x in ok], "new_reviews_on_hold": on_hold(s) or "no",
                 "working_now": ["%s on %s" % (j["agent"], j["project"]) for j in s.working() if j["agent"] != "talk"], "background_work": why_wait(s) or "may run now",
                 "private_projects_waiting_for_permission": sum(1 for p in s.projects() if not p["send_ok"])}

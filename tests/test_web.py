@@ -291,6 +291,38 @@ class Web(unittest.TestCase):
         self.assertEqual(web.short("Slow (a.js:1)"), "Slow")
         self.assertEqual(web.plain_steps(["Reading a.go", "Reading b.go", "Searching the web for “x”"]), ["Reading the app, 2 places", "Searching the web for “x”"])
 
+    def test_the_chat_adds_and_changes_tasks_only_when_you_press(self):
+        s, key = self.s, self.i
+        press = lambda what, note, key=key: self.req("POST", "/idea/%d/offer" % key if key else "/desk/offer", {"m": s.say(key, "cofounder", "ok", what, note)})
+        last = lambda: s.one("SELECT * FROM ideas ORDER BY id DESC")
+        before = last()["id"]; s.say(key, "cofounder", "ok", "add", "Parents see fees\nShow it"); self.assertEqual(last()["id"], before)
+        self.assertEqual(press("add", "Parents see the exam dates\nPut the dates on the first page.\nPhones first.")[0], 303)
+        n = last(); self.assertEqual((n["status"], n["kind"], n["pitch"], n["project"], n["proposal"]), ("approved", "code", "Parents see the exam dates", "demo", "Put the dates on the first page.\nPhones first."))
+        self.assertIn(n["id"], [x["id"] for x in web.engine.build_queue(s)]); self.assertIn("What you asked for", self.req("GET", "/idea/%d" % n["id"])[1])
+        self.assertEqual(press("add", "Parents see the exam dates\nAgain")[0], 400)
+        n = s.add_idea("demo", "x", idea("Teachers hear about it", kind="people")); s.update(n, status="approved", steps='[{"text": "Call them", "done": true}, {"text": "Write a note", "done": false}]')
+        press("change %d" % n, "- Call them\n2. Send a message", 0)
+        self.assertEqual([(x["text"], x["done"]) for x in json.loads(s.idea(n)["steps"])], [("Call them", True), ("Send a message", False)])
+        s.update(key, status="proposed", build=""); press("change", "Only for Class 10"); i = s.idea(key); self.assertEqual((i["status"], i["reason"]), ("proposed", "Only for Class 10"))
+        s.update(key, status="approved", build='{"phase": "write"}'); self.assertEqual(press("change", "x")[0], 400)
+
+    def test_my_list_holds_everything_that_waits_for_you(self):
+        s, see = self.s, lambda: self.req("GET", "/mine")[1]
+        s.update(self.i, status="built", pitch="Marks arrive", found="[]")
+        n = s.add_idea("demo", "x", idea("Tell teachers", kind="people")); s.update(n, status="approved", steps='[{"text": "Call them", "done": false}, {"text": "Write a note", "done": false}]')
+        self.assertEqual(self.req("POST", "/mine/add", {"text": "Pay <the> bill", "about": ""})[0], 303)
+        self.assertEqual(self.req("POST", "/mine/add", {"text": " "})[0], 400); self.assertEqual(self.req("POST", "/mine/add", {"text": "x", "about": "../x"})[0], 400)
+        body = see()
+        for x in ("Marks arrive", "Call them", "Pay &lt;the&gt; bill", "My list <b>%d</b>" % body.count('class="row"')):
+            self.assertIn(x, body)
+        self.assertNotIn("Write a note", body)  # one step at a time
+        self.assertEqual(self.req("POST", "/idea/%d/tick" % n, {"n": "0", "back": "mine"})[0], 303); self.assertIn("Write a note", see())
+        m = s.say(0, "cofounder", "ok", "todo", "- Call Asha\n- Pay <the> bill"); self.assertEqual(len(s.todos()), 1)
+        self.req("POST", "/desk/offer", {"m": m}); self.assertEqual([x["text"] for x in s.todos()], ["Pay <the> bill", "Call Asha"])
+        one = s.todos()[0]["id"]; self.req("POST", "/desk/offer", {"m": s.say(0, "cofounder", "ok", "done %d" % one)})
+        self.assertEqual([x["text"] for x in s.todos()], ["Call Asha"]); self.assertIn("Done this week (1)", see())
+        self.req("POST", "/mine/%d/undo" % one, {}); self.assertEqual(len(s.todos()), 2)
+
     def test_people_ideas_become_checklists(self):
         i = self.s.add_idea("demo", "x", idea("Call teachers", kind="people", steps=["Call", "Write"]))
         self.s.update(i, status="proposed")
